@@ -4,14 +4,17 @@ import { ArrowRight, Check, Info, ShieldCheck, X } from "lucide-react";
 import type { Difficulty } from "../../bindings/Difficulty";
 import type { GameMode } from "../../bindings/GameMode";
 import type { GameVersion } from "../../bindings/GameVersion";
+import type { LauncherInstance } from "../../bindings/LauncherInstance";
 import type { Loader } from "../../bindings/Loader";
+import type { ModSort } from "../../bindings/ModSort";
 import { Button, Card, Field, inputClass, ProgressBar, Segmented, Spinner, Switch } from "../../components/ui";
 import { t } from "../../i18n";
 import { api, errorMessage, openExternal } from "../../lib/api";
-import { authPluginName, formatMb, gb, loaderName, skinPluginName } from "../../lib/format";
+import { authPluginName, formatMb, gb, isModded, loaderName, skinPluginName } from "../../lib/format";
 import { useHearth } from "../../lib/store";
+import { InstancePicker, LauncherInstallStep, ModsStep, type Overrides } from "./FromLauncher";
 
-interface FormState {
+export interface WizardForm {
   loader: Loader;
   version: string;
   showUnstable: boolean;
@@ -28,14 +31,26 @@ interface FormState {
   nickProtection: boolean;
   /** Скины Ely.by в пиратском режиме. */
   elySkins: boolean;
+  /** С нуля или из сборки Hearth Launcher. */
+  source: "scratch" | "launcher";
+  /** Выбранная сборка лаунчера. */
+  instanceId: string;
 }
 
 const LOADERS: Loader[] = ["paper", "vanilla", "fabric", "purpur", "neoforge", "forge"];
 
+type Step = 1 | 2 | 3;
+
 export function Wizard() {
   const system = useHearth((s) => s.system);
-  const [step, setStep] = useState<1 | 2>(1);
-  const [form, setForm] = useState<FormState>(() => ({
+  const [step, setStep] = useState<Step>(1);
+  const [instances, setInstances] = useState<LauncherInstance[] | null>(null);
+  // Раскладка модов и ручные правки — на выбранную сборку; при смене сборки сбрасываются.
+  const [sort, setSort] = useState<{ instanceId: string; sort: ModSort } | null>(null);
+  const [overrides, setOverrides] = useState<Overrides>({});
+  const [form, setForm] = useState<WizardForm>(() => ({
+    source: "scratch",
+    instanceId: "",
     loader: "paper",
     version: "",
     showUnstable: false,
@@ -52,29 +67,81 @@ export function Wizard() {
   }));
   const [createdId, setCreatedId] = useState<string | null>(null);
 
+  useEffect(() => {
+    api.listLauncherInstances().then(setInstances, (e) => {
+      console.warn("Не удалось прочитать сборки лаунчера", e);
+      setInstances([]);
+    });
+  }, []);
+
+  const instance = instances?.find((i) => i.id === form.instanceId) ?? null;
+  const fromLauncher = form.source === "launcher" && instance !== null;
+  const modded = fromLauncher && isModded(instance.loader);
+  const currentSort = sort && sort.instanceId === form.instanceId ? sort.sort : null;
+  const steps = fromLauncher
+    ? modded
+      ? [t.fromLauncher.stepInstance, t.fromLauncher.stepMods, t.fromLauncher.stepTrial]
+      : [t.fromLauncher.stepInstance, t.fromLauncher.stepTrial]
+    : [t.wizard.stepServer, t.wizard.stepInstall];
+  const lastStep = steps.length as Step;
+  // Без модов (ванильная сборка) раскладка пустая, шаг «Моды» пропускается.
+  const emptySort: ModSort = { mods: [], online: true };
+
+  function pickInstance(id: string) {
+    setForm((f) => ({ ...f, instanceId: id }));
+    if (id !== form.instanceId) setOverrides({});
+  }
+
   return (
     <div className="px-8 py-7">
       <div className="w-full max-w-[820px] flex flex-col gap-[22px]">
         <header className="flex flex-col gap-3.5">
           <h1 className="m-0 text-[28px] font-bold tracking-tight">{t.wizard.title}</h1>
-          <Steps step={step} />
+          <Steps step={step} items={steps} />
         </header>
         {step === 1 ? (
-          <FormStep form={form} setForm={setForm} onNext={() => setStep(2)} />
-        ) : (
+          <FormStep
+            form={form}
+            setForm={setForm}
+            instances={instances}
+            instance={instance}
+            onPickInstance={pickInstance}
+            onNext={() => setStep(2)}
+          />
+        ) : !fromLauncher ? (
           <InstallStep form={form} createdId={createdId} setCreatedId={setCreatedId} onBack={() => setStep(1)} />
+        ) : step === 2 && modded ? (
+          <ModsStep
+            instance={instance}
+            form={form}
+            sort={currentSort}
+            setSort={(s) => setSort({ instanceId: instance.id, sort: s })}
+            overrides={overrides}
+            setOverrides={setOverrides}
+            onBack={() => setStep(1)}
+            onNext={() => setStep(3)}
+          />
+        ) : (
+          <LauncherInstallStep
+            instance={instance}
+            form={form}
+            sort={modded ? (currentSort ?? emptySort) : emptySort}
+            overrides={overrides}
+            createdId={createdId}
+            setCreatedId={setCreatedId}
+            onBack={() => setStep((lastStep - 1) as Step)}
+          />
         )}
       </div>
     </div>
   );
 }
 
-function Steps({ step }: { step: 1 | 2 }) {
-  const items = [t.wizard.stepServer, t.wizard.stepInstall];
+function Steps({ step, items }: { step: Step; items: string[] }) {
   return (
     <ol aria-label="Шаги" className="m-0 p-0 list-none flex flex-wrap gap-2">
       {items.map((label, i) => {
-        const n = (i + 1) as 1 | 2;
+        const n = i + 1;
         const done = n < step;
         const active = n === step;
         return (
@@ -103,17 +170,23 @@ function Steps({ step }: { step: 1 | 2 }) {
 function FormStep({
   form,
   setForm,
+  instances,
+  instance,
+  onPickInstance,
   onNext,
 }: {
-  form: FormState;
-  setForm: (f: (prev: FormState) => FormState) => void;
+  form: WizardForm;
+  setForm: (f: (prev: WizardForm) => WizardForm) => void;
+  instances: LauncherInstance[] | null;
+  instance: LauncherInstance | null;
+  onPickInstance: (id: string) => void;
   onNext: () => void;
 }) {
   const system = useHearth((s) => s.system);
   const [versions, setVersions] = useState<GameVersion[] | null>(null);
   const [versionsError, setVersionsError] = useState<string | null>(null);
   const [reload, setReload] = useState(0);
-  const update = <K extends keyof FormState>(key: K, value: FormState[K]) => setForm((f) => ({ ...f, [key]: value }));
+  const update = <K extends keyof WizardForm>(key: K, value: WizardForm[K]) => setForm((f) => ({ ...f, [key]: value }));
 
   useEffect(() => {
     let cancelled = false;
@@ -141,101 +214,74 @@ function FormStep({
   const latestStable = versions?.find((v) => v.stable)?.id;
   const nameOk = form.name.trim().length > 0 && form.name.trim().length <= 64;
   const portOk = form.port >= 1024 && form.port <= 65535;
-  const canContinue = nameOk && portOk && form.version !== "" && form.maxPlayers >= 1;
+  const launcher = form.source === "launcher";
+  const canContinue = nameOk && portOk && form.maxPlayers >= 1 && (launcher ? instance !== null : form.version !== "");
+  // Ядро, от которого зависят пиратские настройки: у сборки — её загрузчик.
+  const loader = launcher && instance ? instance.loader : form.loader;
+
+  function chooseInstance(inst: LauncherInstance) {
+    // Название по умолчанию — имя сборки, пока пользователь не ввёл своё.
+    setForm((f) => {
+      const prev = instances?.find((i) => i.id === f.instanceId);
+      const untouched = f.name === t.wizard.defaultName || (prev && f.name === prev.name);
+      return untouched ? { ...f, name: inst.name.slice(0, 64) } : f;
+    });
+    onPickInstance(inst.id);
+  }
+
+  function chooseSource(source: WizardForm["source"]) {
+    update("source", source);
+    if (source === "launcher" && !instance && instances?.[0]) chooseInstance(instances[0]);
+  }
 
   return (
     <>
-      <section aria-label={t.wizard.edition} className="flex flex-col gap-2.5">
-        <h2 className="m-0 text-base font-semibold">{t.wizard.edition}</h2>
-        <div className="flex flex-wrap gap-2.5">
-          <button type="button" aria-pressed="true" className="flex-[1_1_240px] flex flex-col gap-1 p-3.5 px-4 rounded-xl border-2 border-accent bg-[#221a13] text-left">
-            <span className="font-bold">{t.wizard.java}</span>
-            <span className="text-[13px] text-soft">{t.wizard.javaAbout}</span>
-          </button>
-          <button type="button" aria-pressed="false" disabled className="flex-[1_1_240px] flex flex-col gap-1 p-3.5 px-4 rounded-xl border border-line bg-[#181512] text-faint text-left">
-            <span className="font-bold">
-              {t.wizard.bedrock}
-              <span className="font-medium text-xs px-2 py-0.5 rounded-full bg-chip ml-1.5">{t.app.soon}</span>
-            </span>
-            <span className="text-[13px]">{t.wizard.bedrockAbout}</span>
-          </button>
-        </div>
-      </section>
-
-      <section aria-label={t.wizard.core} className="flex flex-col gap-2.5">
-        <h2 className="m-0 text-base font-semibold">{t.wizard.core}</h2>
-        <div className="grid gap-2.5 grid-cols-[repeat(auto-fit,minmax(300px,1fr))]">
-          {LOADERS.map((loader) => {
-            const active = form.loader === loader;
-            return (
-              <button
-                key={loader}
-                type="button"
-                aria-pressed={active}
-                onClick={() => update("loader", loader)}
-                className={`flex flex-col gap-1.5 p-3.5 px-4 rounded-xl text-left transition ${
-                  active ? "border-2 border-accent bg-[#221a13]" : "border border-line bg-card hover:bg-[#211c18]"
-                }`}
-              >
-                <span className="flex items-center justify-between gap-2">
-                  <span className="font-bold">{loaderName(loader)}</span>
-                  {loader === "paper" && (
-                    <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-accent text-accent-ink">{t.loader.recommended}</span>
-                  )}
-                </span>
-                <span className={`text-[13px] ${active ? "text-soft" : "text-muted"}`}>{t.loader[loader].about}</span>
-              </button>
-            );
-          })}
-        </div>
-      </section>
-
-      <div className="flex flex-wrap gap-4">
-        <Field label={t.wizard.version} className="flex-[1_1_260px]">
-          {(id) => (
-            <>
-              {versionsError ? (
-                <div className="flex items-center gap-3 h-11 px-3 rounded-[10px] border border-[#5a2a24] bg-err-bg text-err text-[13px]">
-                  <span className="flex-1">{t.wizard.versionsFailed}</span>
-                  <Button size="sm" onClick={() => setReload((r) => r + 1)}>
-                    {t.actions.retry}
-                  </Button>
-                </div>
-              ) : (
-                <select
-                  id={id}
-                  value={form.version}
-                  disabled={!versions}
-                  onChange={(e) => update("version", e.target.value)}
-                  className={inputClass}
+      {instances && instances.length > 0 && (
+        <section aria-label={t.fromLauncher.source} className="flex flex-col gap-2.5">
+          <h2 className="m-0 text-base font-semibold">{t.fromLauncher.source}</h2>
+          <div className="flex flex-wrap gap-2.5">
+            {(["scratch", "launcher"] as const).map((source) => {
+              const active = form.source === source;
+              return (
+                <button
+                  key={source}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => chooseSource(source)}
+                  className={`flex-[1_1_240px] flex flex-col gap-1 p-3.5 px-4 rounded-xl text-left transition ${
+                    active ? "border-2 border-accent bg-[#221a13]" : "border border-line bg-card hover:bg-[#211c18]"
+                  }`}
                 >
-                  {!versions && <option>{t.wizard.loadingVersions}</option>}
-                  {versions?.map((v) => (
-                    <option key={v.id} value={v.id}>
-                      {v.id}
-                      {v.id === latestStable ? ` — ${t.wizard.latest}` : ""}
-                    </option>
-                  ))}
-                </select>
-              )}
-              <label className="flex items-center gap-2 text-muted text-[13px]">
-                <input
-                  type="checkbox"
-                  checked={form.showUnstable}
-                  onChange={(e) => update("showUnstable", e.target.checked)}
-                  className="w-[18px] h-[18px]"
-                />
-                {t.wizard.showUnstable}
-              </label>
-            </>
-          )}
-        </Field>
-        <Field label={t.wizard.name} hint={t.wizard.nameHint} className="flex-[1_1_260px]">
-          {(id) => (
-            <input id={id} value={form.name} maxLength={64} onChange={(e) => update("name", e.target.value)} className={inputClass} />
-          )}
-        </Field>
-      </div>
+                  <span className="font-bold">{t.fromLauncher[source]}</span>
+                  <span className={`text-[13px] ${active ? "text-soft" : "text-muted"}`}>
+                    {source === "scratch" ? t.fromLauncher.scratchAbout : t.fromLauncher.launcherAbout}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      {launcher ? (
+        <>
+          <InstancePicker instances={instances} value={form.instanceId} onChange={chooseInstance} />
+          <Field label={t.wizard.name} hint={t.wizard.nameHint}>
+            {(id) => (
+              <input id={id} value={form.name} maxLength={64} onChange={(e) => update("name", e.target.value)} className={inputClass} />
+            )}
+          </Field>
+        </>
+      ) : (
+        <ScratchCore
+          form={form}
+          update={update}
+          versions={versions}
+          versionsError={versionsError}
+          latestStable={latestStable}
+          onReload={() => setReload((r) => r + 1)}
+        />
+      )}
 
       <Card label={t.wizard.memory} className="flex flex-col gap-2.5 p-4 px-[18px]">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
@@ -323,10 +369,10 @@ function FormStep({
           onChange={(v) => update("pirateMode", v)}
         />
         {form.pirateMode &&
-          (!authPluginName(form.loader) ? (
+          (!authPluginName(loader) ? (
             <p className="m-0 flex items-start gap-2.5 px-3.5 py-3 rounded-[10px] bg-err-bg text-err text-[13px]">
               <Info size={16} className="shrink-0 mt-0.5" aria-hidden="true" />
-              {t.wizard.vanillaNoProtection(loaderName(form.loader))}
+              {t.wizard.vanillaNoProtection(loaderName(loader))}
             </p>
           ) : (
             <ToggleRow
@@ -337,7 +383,7 @@ function FormStep({
               warn={!form.nickProtection}
             />
           ))}
-        {form.pirateMode && skinPluginName(form.loader) && (
+        {form.pirateMode && skinPluginName(loader) && (
           <ToggleRow
             label={t.skins.label}
             hint={form.elySkins ? t.skins.onHint : t.skins.offHint}
@@ -400,7 +446,7 @@ function ToggleRow({
   );
 }
 
-type StepState = "pending" | "active" | "done" | "failed";
+export type StepState = "pending" | "active" | "done" | "failed";
 
 function InstallStep({
   form,
@@ -408,7 +454,7 @@ function InstallStep({
   setCreatedId,
   onBack,
 }: {
-  form: FormState;
+  form: WizardForm;
   createdId: string | null;
   setCreatedId: (id: string) => void;
   onBack: () => void;
@@ -495,30 +541,7 @@ function InstallStep({
 
   return (
     <>
-      <Card label={t.wizard.eulaTitle} className="flex flex-col gap-3 p-[18px] px-5">
-        <h2 className="m-0 text-base font-semibold">{t.wizard.eulaTitle}</h2>
-        <p className="m-0 text-soft leading-relaxed">{t.wizard.eulaText}</p>
-        <a
-          href="https://aka.ms/MinecraftEULA"
-          onClick={(e) => {
-            e.preventDefault();
-            void openExternal("https://aka.ms/MinecraftEULA");
-          }}
-          className="font-semibold text-link hover:text-accent-text w-fit"
-        >
-          {t.wizard.eulaLink}
-        </a>
-        <label className="flex items-center gap-2.5 p-3 px-3.5 rounded-[10px] bg-raised font-semibold">
-          <input
-            type="checkbox"
-            checked={accepted || started}
-            disabled={started}
-            onChange={(e) => setAccepted(e.target.checked)}
-            className="w-5 h-5"
-          />
-          {t.wizard.eulaAccept}
-        </label>
-      </Card>
+      <EulaCard accepted={accepted} setAccepted={setAccepted} started={started} />
 
       {started && (
         <Card label={t.wizard.install} className="flex flex-col gap-1 p-[18px] px-5">
@@ -591,7 +614,7 @@ function InstallStep({
   );
 }
 
-function StepIcon({ state }: { state: StepState }) {
+export function StepIcon({ state }: { state: StepState }) {
   if (state === "done")
     return (
       <span className="w-7 h-7 rounded-full bg-[#2f4a39] text-[#a8efc6] flex items-center justify-center shrink-0">
@@ -606,4 +629,154 @@ function StepIcon({ state }: { state: StepState }) {
       </span>
     );
   return <span className="w-7 h-7 rounded-full border-2 border-line-strong shrink-0" />;
+}
+
+/** Издание, ядро и версия игры — для сервера «с нуля». */
+function ScratchCore({
+  form,
+  update,
+  versions,
+  versionsError,
+  latestStable,
+  onReload,
+}: {
+  form: WizardForm;
+  update: <K extends keyof WizardForm>(key: K, value: WizardForm[K]) => void;
+  versions: GameVersion[] | null;
+  versionsError: string | null;
+  latestStable: string | undefined;
+  onReload: () => void;
+}) {
+  return (
+    <>
+      <section aria-label={t.wizard.edition} className="flex flex-col gap-2.5">
+        <h2 className="m-0 text-base font-semibold">{t.wizard.edition}</h2>
+        <div className="flex flex-wrap gap-2.5">
+          <button type="button" aria-pressed="true" className="flex-[1_1_240px] flex flex-col gap-1 p-3.5 px-4 rounded-xl border-2 border-accent bg-[#221a13] text-left">
+            <span className="font-bold">{t.wizard.java}</span>
+            <span className="text-[13px] text-soft">{t.wizard.javaAbout}</span>
+          </button>
+          <button type="button" aria-pressed="false" disabled className="flex-[1_1_240px] flex flex-col gap-1 p-3.5 px-4 rounded-xl border border-line bg-[#181512] text-faint text-left">
+            <span className="font-bold">
+              {t.wizard.bedrock}
+              <span className="font-medium text-xs px-2 py-0.5 rounded-full bg-chip ml-1.5">{t.app.soon}</span>
+            </span>
+            <span className="text-[13px]">{t.wizard.bedrockAbout}</span>
+          </button>
+        </div>
+      </section>
+
+      <section aria-label={t.wizard.core} className="flex flex-col gap-2.5">
+        <h2 className="m-0 text-base font-semibold">{t.wizard.core}</h2>
+        <div className="grid gap-2.5 grid-cols-[repeat(auto-fit,minmax(300px,1fr))]">
+          {LOADERS.map((loader) => {
+            const active = form.loader === loader;
+            return (
+              <button
+                key={loader}
+                type="button"
+                aria-pressed={active}
+                onClick={() => update("loader", loader)}
+                className={`flex flex-col gap-1.5 p-3.5 px-4 rounded-xl text-left transition ${
+                  active ? "border-2 border-accent bg-[#221a13]" : "border border-line bg-card hover:bg-[#211c18]"
+                }`}
+              >
+                <span className="flex items-center justify-between gap-2">
+                  <span className="font-bold">{loaderName(loader)}</span>
+                  {loader === "paper" && (
+                    <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-accent text-accent-ink">{t.loader.recommended}</span>
+                  )}
+                </span>
+                <span className={`text-[13px] ${active ? "text-soft" : "text-muted"}`}>{t.loader[loader].about}</span>
+              </button>
+            );
+          })}
+        </div>
+      </section>
+
+      <div className="flex flex-wrap gap-4">
+        <Field label={t.wizard.version} className="flex-[1_1_260px]">
+          {(id) => (
+            <>
+              {versionsError ? (
+                <div className="flex items-center gap-3 h-11 px-3 rounded-[10px] border border-[#5a2a24] bg-err-bg text-err text-[13px]">
+                  <span className="flex-1">{t.wizard.versionsFailed}</span>
+                  <Button size="sm" onClick={() => onReload()}>
+                    {t.actions.retry}
+                  </Button>
+                </div>
+              ) : (
+                <select
+                  id={id}
+                  value={form.version}
+                  disabled={!versions}
+                  onChange={(e) => update("version", e.target.value)}
+                  className={inputClass}
+                >
+                  {!versions && <option>{t.wizard.loadingVersions}</option>}
+                  {versions?.map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {v.id}
+                      {v.id === latestStable ? ` — ${t.wizard.latest}` : ""}
+                    </option>
+                  ))}
+                </select>
+              )}
+              <label className="flex items-center gap-2 text-muted text-[13px]">
+                <input
+                  type="checkbox"
+                  checked={form.showUnstable}
+                  onChange={(e) => update("showUnstable", e.target.checked)}
+                  className="w-[18px] h-[18px]"
+                />
+                {t.wizard.showUnstable}
+              </label>
+            </>
+          )}
+        </Field>
+        <Field label={t.wizard.name} hint={t.wizard.nameHint} className="flex-[1_1_260px]">
+          {(id) => (
+            <input id={id} value={form.name} maxLength={64} onChange={(e) => update("name", e.target.value)} className={inputClass} />
+          )}
+        </Field>
+      </div>
+    </>
+  );
+}
+
+export function EulaCard({
+  accepted,
+  setAccepted,
+  started,
+}: {
+  accepted: boolean;
+  setAccepted: (v: boolean) => void;
+  started: boolean;
+}) {
+  return (
+    <Card label={t.wizard.eulaTitle} className="flex flex-col gap-3 p-[18px] px-5">
+      <h2 className="m-0 text-base font-semibold">{t.wizard.eulaTitle}</h2>
+      <p className="m-0 text-soft leading-relaxed">{t.wizard.eulaText}</p>
+      <a
+        href="https://aka.ms/MinecraftEULA"
+        onClick={(e) => {
+          e.preventDefault();
+          void openExternal("https://aka.ms/MinecraftEULA");
+        }}
+        className="font-semibold text-link hover:text-accent-text w-fit"
+      >
+        {t.wizard.eulaLink}
+      </a>
+      <label className="flex items-center gap-2.5 p-3 px-3.5 rounded-[10px] bg-raised font-semibold">
+        <input
+          type="checkbox"
+          checked={accepted || started}
+          disabled={started}
+          onChange={(e) => setAccepted(e.target.checked)}
+          className="w-5 h-5"
+        />
+        {t.wizard.eulaAccept}
+      </label>
+    </Card>
+  );
 }

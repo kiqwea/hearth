@@ -17,6 +17,7 @@ import type { PlayitAgentState } from "../bindings/PlayitAgentState";
 import type { PlayitStatus } from "../bindings/PlayitStatus";
 import type { ServerMeta } from "../bindings/ServerMeta";
 import type { ServerStatus } from "../bindings/ServerStatus";
+import type { SortedMod } from "../bindings/SortedMod";
 import type { HearthApi } from "./api";
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -347,6 +348,88 @@ export function createMockApi(): HearthApi {
         { state: "stopped" },
       );
       return summary(id).meta;
+    },
+    listLauncherInstances: async () => {
+      await wait(300);
+      return [
+        { id: "bmc6", name: "BMC6", gameVersion: "26.1.2", loader: "neoforge", loaderVersion: "26.1.2.130", modCount: 288, lastPlayed: Math.floor(Date.now() / 1000) - 3600 },
+        { id: "test-1.21.4-fabric", name: "Тест Fabric", gameVersion: "1.21.4", loader: "fabric", loaderVersion: "0.16.10", modCount: 6, lastPlayed: null },
+      ];
+    },
+    sortLauncherMods: async (instanceId) => {
+      await wait(1200);
+      const mod = (
+        file: string,
+        title: string,
+        place: SortedMod["place"],
+        reason: SortedMod["reason"],
+        sure = true,
+      ): SortedMod => ({ file, title, iconUrl: null, projectId: null, modIds: [file.split("-")[0]], place, sure, reason, sizeBytes: 1_400_000 });
+      const all: SortedMod[] = [
+        mod("create-6.1.jar", "Create", "everyone", { kind: "modrinth" }),
+        mod("balm-neoforge-21.jar", "Balm", "everyone", { kind: "requiredBy", title: "Waystones" }),
+        mod("waystones-neoforge-21.jar", "Waystones", "everyone", { kind: "modrinth" }),
+        mod("jei-26.1.jar", "Just Enough Items", "everyone", { kind: "modrinth" }),
+        mod("ftb-chunks-2101.jar", "FTB Chunks", "everyone", { kind: "modFile" }),
+        mod("servercore-1.5.jar", "ServerCore", "serverOnly", { kind: "modrinth" }),
+        mod("skinrestorer-2.3.jar", "SkinRestorer", "serverOnly", { kind: "modrinth" }),
+        mod("sodium-0.7.jar", "Sodium", "playerOnly", { kind: "modrinth" }),
+        mod("iris-1.9.jar", "Iris Shaders", "playerOnly", { kind: "modrinth" }),
+        mod("modmenu-14.jar", "Mod Menu", "playerOnly", { kind: "knownClientMod" }),
+        mod("mapdistancefix-1.0.jar", "Map Distance Fix", "everyone", { kind: "unknown" }, false),
+        mod("ScalableLux-0.2.jar", "ScalableLux", "everyone", { kind: "unknown" }, false),
+        mod("rei-addon-1.0.jar", "REI Addon", "playerOnly", { kind: "needsClientMod", title: "Roughly Enough Items" }, false),
+        mod("my-local-mod.jar", "my-local-mod", "everyone", { kind: "unknown" }, false),
+      ];
+      return { mods: instanceId === "bmc6" ? all : all.slice(0, 6), online: instanceId === "bmc6" };
+    },
+    createServerFromInstance: async (req) => {
+      await wait(1500);
+      const id = `server-${Math.random().toString(16).slice(2, 8)}`;
+      const fabric = req.instanceId !== "bmc6";
+      add(
+        meta({
+          id,
+          name: req.name,
+          loader: fabric ? "fabric" : "neoforge",
+          gameVersion: fabric ? "1.21.4" : "26.1.2",
+          memoryMb: req.memoryMb,
+          port: req.port ?? 25565,
+          installed: false,
+          jar: null,
+          pirateMode: req.pirateMode,
+          elySkins: req.elySkins,
+          launcherInstance: req.instanceId,
+          pinnedLoaderVersion: fabric ? "0.16.10" : "26.1.2.130",
+        }),
+        { state: "stopped" },
+      );
+      return summary(id).meta;
+    },
+    trialRun: async (id) => {
+      const trial = (attempt: number, message: string) =>
+        emit({ type: "trial", data: { serverId: id, attempt, maxAttempts: 8, message } });
+      trial(1, "Пробный запуск");
+      await boot(id);
+      await wait(1500);
+      setStatus(id, { state: "stopping" });
+      await wait(500);
+      setStatus(id, { state: "stopped" });
+      line(id, "system", "Убран мод ScalableLux: мод только для игроков");
+      trial(1, "Убран мод ScalableLux: мод только для игроков\nДобавлен мод Balm: без него не запускается «Waystones»");
+      await wait(600);
+      trial(2, "Пробный запуск, попытка 2");
+      await boot(id);
+      await wait(1500);
+      trial(2, "Сервер запустился");
+      return {
+        ok: true,
+        attempts: 2,
+        removed: [{ file: "ScalableLux-0.2.jar", title: "ScalableLux", reason: { kind: "clientOnly" }, sure: true }],
+        added: [{ file: "balm-neoforge-21.jar", title: "Balm", reason: { kind: "neededBy", title: "Waystones" }, sure: true }],
+        problem: null,
+        cancelled: false,
+      };
     },
     updateServer: async (id, patch) => {
       const s = servers.get(id)!;

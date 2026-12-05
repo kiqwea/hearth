@@ -13,6 +13,7 @@ import type { ServerStatus } from "../bindings/ServerStatus";
 import type { ServerSummary } from "../bindings/ServerSummary";
 import type { StatsSample } from "../bindings/StatsSample";
 import type { SystemInfo } from "../bindings/SystemInfo";
+import type { TrialEvent } from "../bindings/TrialEvent";
 import { t } from "../i18n";
 import { api, errorMessage, openExternal, type AvailableUpdate } from "./api";
 
@@ -45,6 +46,8 @@ interface HearthState {
   servers: Record<string, ServerSummary>;
   consoles: Record<string, ConsoleLine[]>;
   install: Record<string, InstallProgress | undefined>;
+  /** Ход пробного запуска (сервер из сборки лаунчера): последнее событие. */
+  trial: Record<string, TrialEvent | undefined>;
   /** Когда сервер перешёл в «Работает» (для счётчика времени работы). */
   runningSince: Record<string, number>;
   toasts: Toast[];
@@ -109,6 +112,7 @@ export const useHearth = create<HearthState>((set, get) => ({
   servers: {},
   consoles: {},
   install: {},
+  trial: {},
   runningSince: {},
   toasts: [],
   appSettingsOpen: false,
@@ -350,6 +354,9 @@ function handleEvent(event: Event) {
       break;
     case "install":
       useHearth.setState((st) => ({ install: { ...st.install, [event.data.serverId]: event.data.progress } }));
+      break;
+    case "trial":
+      useHearth.setState((st) => ({ trial: { ...st.trial, [event.data.serverId]: event.data } }));
       break;
     case "playit":
       onPlayit(event.data);

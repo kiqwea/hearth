@@ -22,12 +22,15 @@ import type { UpdateResult } from "../bindings/UpdateResult";
 import type { SavedWorld } from "../bindings/SavedWorld";
 import type { StatsSample } from "../bindings/StatsSample";
 import type { ConsoleLine } from "../bindings/ConsoleLine";
+import type { CreateFromInstanceRequest } from "../bindings/CreateFromInstanceRequest";
 import type { CreateServerRequest } from "../bindings/CreateServerRequest";
 import type { DirectAttempt } from "../bindings/DirectAttempt";
 import type { Event } from "../bindings/Event";
 import type { GameVersion } from "../bindings/GameVersion";
 import type { InstalledJava } from "../bindings/InstalledJava";
+import type { LauncherInstance } from "../bindings/LauncherInstance";
 import type { Loader } from "../bindings/Loader";
+import type { ModSort } from "../bindings/ModSort";
 import type { NetworkInfo } from "../bindings/NetworkInfo";
 import type { PirateResult } from "../bindings/PirateResult";
 import type { PlayerAction } from "../bindings/PlayerAction";
@@ -38,6 +41,7 @@ import type { ServerMeta } from "../bindings/ServerMeta";
 import type { ServerPatch } from "../bindings/ServerPatch";
 import type { ServerSummary } from "../bindings/ServerSummary";
 import type { SystemInfo } from "../bindings/SystemInfo";
+import type { TrialReport } from "../bindings/TrialReport";
 import { createMockApi } from "./mock";
 
 /** Ошибка из Rust: `kind` для логики интерфейса, `message` для показа пользователю. */
@@ -66,6 +70,16 @@ export interface HearthApi {
   listServers(): Promise<ServerSummary[]>;
   getServer(id: string): Promise<ServerSummary>;
   createServer(request: CreateServerRequest): Promise<ServerMeta>;
+
+  // Сервер из сборки Hearth Launcher
+  /** Сборки лаунчера, недавние первыми. Пусто, если лаунчера нет. */
+  listLauncherInstances(): Promise<LauncherInstance[]>;
+  /** Раскладка модов сборки: что ставить на сервер, что оставить игрокам. */
+  sortLauncherMods(instanceId: string): Promise<ModSort>;
+  /** Создаёт сервер (не установленным) и копирует выбранные моды и настройки. */
+  createServerFromInstance(request: CreateFromInstanceRequest): Promise<ServerMeta>;
+  /** Установка, запуск и уборка мешающих модов. Ход — события `trial`. */
+  trialRun(id: string): Promise<TrialReport>;
   updateServer(id: string, patch: ServerPatch): Promise<ServerMeta>;
   /** `deleteTunnel`: удалить и адрес сервера в аккаунте playit. */
   deleteServer(id: string, deleteTunnel: boolean): Promise<void>;
@@ -202,6 +216,10 @@ const tauriApi: HearthApi = {
   listServers: () => invoke("list_servers"),
   getServer: (id) => invoke("get_server", { id }),
   createServer: (request) => invoke("create_server", { request }),
+  listLauncherInstances: () => invoke("list_launcher_instances"),
+  sortLauncherMods: (instanceId) => invoke("sort_launcher_mods", { instanceId }),
+  createServerFromInstance: (request) => invoke("create_server_from_instance", { request }),
+  trialRun: (id) => invoke("trial_run_server", { id }),
   updateServer: (id, patch) => invoke("update_server", { id, patch }),
   deleteServer: (id, deleteTunnel) => invoke("delete_server", { id, deleteTunnel }),
   installServer: (id) => invoke("install_server", { id }),
