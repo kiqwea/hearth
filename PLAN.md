@@ -74,7 +74,7 @@
     сервер запускается (а свет сломан); REI так же падает в `LocalPlayer` уже после «Done». Поэтому клиентский код
     ищется и после удачного старта. ScalableLux срабатывает не всегда — только при некоторых блоках (без Waystones и
     KleeSlabs ошибки не было).
-  - Проверка: юнит-тесты на настоящих выдержках (`testdata/trial/`: ScalableLux на NeoForge, отчёт о падении e4mc) и
+  - Проверка: юнит-тесты на настоящих выдержках (`testdata/trial/`, только `.txt` — `*.log` в .gitignore: ScalableLux на NeoForge, отчёт о падении e4mc) и
     на образцах форматов Forge/Fabric; `cargo test --lib real_logs -- --ignored` — на 13 тыс. строк рабочего BMC6
     ложных виноватых нет; `cargo test --test live trial_run_bmc6 -- --ignored --nocapture` — копия рабочего BMC6 без
     Balm, плюс ScalableLux, REI, Map Distance Fix: 3 запуска, ~1,5 мин, Balm доложен, ScalableLux и REI убраны,
