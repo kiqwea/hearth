@@ -19,4 +19,12 @@ optionalAvailable: number,
 /**
  * Адрес сервера, который попадёт в список серверов (.mrpack).
  */
-address: string | null, };
+address: string | null, 
+/**
+ * Моды не с Modrinth: лягут в сборку самими файлами.
+ */
+files: Array<string>, 
+/**
+ * Сборка Hearth Launcher, из которой сделан сервер: её моды идут друзьям целиком.
+ */
+instance: string | null, };

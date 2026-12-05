@@ -770,22 +770,53 @@ impl ServerManager {
         Some(if meta.port == servers::DEFAULT_PORT || host.contains(':') { host } else { format!("{host}:{}", meta.port) })
     }
 
+    /// Сборка Hearth Launcher, из которой сделан сервер, — если она ещё есть и
+    /// под ту же версию игры и загрузчик (иначе её моды серверу не подходят).
+    fn pack_instance(meta: &ServerMeta) -> Option<friendpack::FromInstance> {
+        let instance_id = meta.launcher_instance.as_deref()?;
+        let found = Self::launcher_root().and_then(|root| {
+            let dir = launcher::instance_dir(&root, instance_id)?;
+            Ok((launcher::instance(&root, instance_id)?, dir))
+        });
+        match found {
+            Ok((instance, dir)) if instance.game_version == meta.game_version && instance.loader == meta.loader => {
+                Some(friendpack::FromInstance { name: instance.name, mods_dir: dir.join("mods"), index: launcher::mod_index(&dir) })
+            }
+            Ok((instance, _)) => {
+                tracing::info!(
+                    "Сервер {}: сборка {instance_id} теперь {} {}, в сборку для друзей — только моды сервера",
+                    meta.id,
+                    instance.loader.display_name(),
+                    instance.game_version
+                );
+                None
+            }
+            Err(e) => {
+                tracing::info!("Сервер {}: сборки {instance_id} нет ({e}), в сборку для друзей — только моды сервера", meta.id);
+                None
+            }
+        }
+    }
+
     /// Что попадёт в сборку (без скачивания).
     pub async fn pack_preview(&self, id: &str, opts: PackOptions) -> Result<PackSummary> {
         let store = self.store();
         let meta = store.load(id)?;
-        friendpack::preview(&self.http, &meta, &store.game_dir(id), opts, self.friend_address(&meta)).await
+        let instance = Self::pack_instance(&meta);
+        friendpack::preview(&self.http, &meta, &store.game_dir(id), opts, instance.as_ref(), self.friend_address(&meta)).await
     }
 
     /// Собирает файл сборки для друзей в `dest`.
     pub async fn export_pack(&self, id: &str, opts: PackOptions, format: PackFormat, dest: &str) -> Result<PackSummary> {
         let store = self.store();
         let meta = store.load(id)?;
+        let instance = Self::pack_instance(&meta);
         let summary = friendpack::build(
             &self.http,
             &meta,
             &store.game_dir(id),
             opts,
+            instance.as_ref(),
             format,
             std::path::Path::new(dest),
             self.friend_address(&meta),

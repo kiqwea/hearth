@@ -1,6 +1,8 @@
-// «Сборка для друзей» (Fabric): моды, нужные игрокам, одним файлом.
+// «Сборка для друзей»: моды, нужные игрокам, одним файлом.
 // .mrpack открывается в Prism Launcher и Modrinth App (лаунчер сам скачает
-// моды и Fabric), zip — для TLauncher и других: папка mods и инструкция.
+// моды с Modrinth и загрузчик, остальные моды лежат внутри), zip — для
+// TLauncher и других: папка mods и инструкция. Сервер из сборки Hearth
+// Launcher отдаёт друзьям все моды этой сборки.
 
 import { useEffect, useState } from "react";
 import { Package } from "lucide-react";
@@ -20,6 +22,8 @@ export function FriendPack({ server, modsKey }: { server: ServerSummary; modsKey
   const toastError = useHearth((s) => s.toastError);
   const [options, setOptions] = useState<PackOptions>({ optional: true, optifine: true });
   const [summary, setSummary] = useState<PackSummary | null>(null);
+  // Последний полученный состав: пока пересчитывается новый, галочки не прыгают.
+  const [known, setKnown] = useState<PackSummary | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [building, setBuilding] = useState<PackFormat | null>(null);
 
@@ -29,7 +33,11 @@ export function FriendPack({ server, modsKey }: { server: ServerSummary; modsKey
     setSummary(null);
     setError(null);
     api.packPreview(meta.id, options).then(
-      (s) => !stale && setSummary(s),
+      (s) => {
+        if (stale) return;
+        setSummary(s);
+        setKnown(s);
+      },
       (e) => !stale && setError(errorMessage(e)),
     );
     return () => {
@@ -57,6 +65,8 @@ export function FriendPack({ server, modsKey }: { server: ServerSummary; modsKey
   }
 
   const empty = summary !== null && summary.mods.length === 0;
+  // Сервер из сборки лаунчера: её моды идут целиком, «по желанию» выбирать не из чего.
+  const showOptional = !(known?.instance && known.optionalAvailable === 0);
 
   return (
     <Card label={t.pack.title} className="px-5 py-4 flex flex-col gap-3">
@@ -71,12 +81,14 @@ export function FriendPack({ server, modsKey }: { server: ServerSummary; modsKey
       </div>
 
       <div className="flex flex-col gap-2">
-        <Check
-          checked={options.optional}
-          onChange={(optional) => setOptions((o) => ({ ...o, optional }))}
-          label={t.pack.optional(summary?.optionalAvailable ?? 0)}
-          hint={t.pack.optionalHint}
-        />
+        {showOptional && (
+          <Check
+            checked={options.optional}
+            onChange={(optional) => setOptions((o) => ({ ...o, optional }))}
+            label={t.pack.optional(summary?.optionalAvailable ?? known?.optionalAvailable ?? 0)}
+            hint={t.pack.optionalHint}
+          />
+        )}
         <Check
           checked={options.optifine}
           onChange={(optifine) => setOptions((o) => ({ ...o, optifine }))}
@@ -96,9 +108,11 @@ export function FriendPack({ server, modsKey }: { server: ServerSummary; modsKey
         <p className="m-0 text-[13px] text-muted">{t.pack.empty}</p>
       ) : (
         <div className="flex flex-col gap-1 text-[13px]">
+          {summary.instance && <span className="text-muted">{t.pack.instance(summary.instance)}</span>}
           <span className="text-soft">
             <span className="font-semibold text-ink">{t.pack.contents(summary.mods.length)}:</span> {summary.mods.join(", ")}
           </span>
+          {summary.files.length > 0 && <span className="text-muted">{t.pack.files(summary.files.length, summary.files.join(", "))}</span>}
           {summary.address && <span className="text-muted">{t.pack.address(summary.address)}</span>}
           {summary.skipped.map((s) => (
             <span key={s} className="text-warn">

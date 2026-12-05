@@ -770,17 +770,34 @@ export function createMockApi(): HearthApi {
       const mods = list
         .filter((m) => m.clientSide === "required" || (options.optional && m.clientSide === "optional" && m.title !== "Lithium"))
         .map((m) => m.title);
+      const instanceId = servers.get(id)!.meta.launcherInstance;
+      if (instanceId) {
+        // Сервер из сборки лаунчера: все её моды, часть — файлами.
+        const files = ["Alex's Mobs (NeoForge)", "Biomes O' Plenty", "FTB Quests", "Sophisticated Backpacks", "XaeroPlus"];
+        const linked = ["Balm", "JEI", "Sodium", "Waystones", "Xaero's Minimap"];
+        return {
+          mods: [...files, ...linked].sort(),
+          skipped: [],
+          optionalAvailable: 0,
+          address: "lime-forest.joinmc.link",
+          files,
+          instance: instanceId === "bmc6" ? "BMC6" : instanceId,
+        };
+      }
       if (options.optifine) mods.push("Sodium", "Iris Shaders", "Entity Culling", "ImmediatelyFast", "FerriteCore");
+      const local = list.filter((m) => !m.projectId).map((m) => m.title);
       return {
-        mods: [...new Set(mods)].sort(),
-        skipped: list.some((m) => !m.projectId) ? ["my-local-mod: файл не с Modrinth, если он нужен игрокам, передайте его отдельно"] : [],
+        mods: [...new Set([...mods, ...local])].sort(),
+        skipped: [],
         optionalAvailable: list.filter((m) => m.clientSide === "optional" && m.title !== "Lithium").length,
         address: "lime-forest.joinmc.link",
+        files: local,
+        instance: null,
       };
     },
     exportPack: async () => {
       await wait(1500);
-      return { mods: [], skipped: [], optionalAvailable: 0, address: null };
+      return { mods: [], skipped: [], optionalAvailable: 0, address: null, files: [], instance: null };
     },
     pickSave: async (name) => `C:\\Users\\Дима\\Downloads\\${name}`,
     checkServerUpdate: async (id) => {

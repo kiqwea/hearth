@@ -98,7 +98,24 @@
   - Строки «Убран/Добавлен…» под шагом пробного запуска берутся из событий `trial`, кроме сообщений
     «Пробный запуск…» и «Сервер запустился» (зависит от текстов в `manager::trial_loop`).
   - Проверено только в браузере на имитации (`npm run dev`), с настоящим ядром — на этапе 6.
-- [ ] Этап 5: сборка для друзей: моды не с Modrinth тоже попадают (zip и overrides в .mrpack) (Sonnet 5.5, medium)
+- [x] Этап 5: сборка для друзей: моды не с Modrinth тоже попадают (zip и overrides в .mrpack) (Sonnet 5.5, medium)
+  - `friendpack.rs`: `PackFile.source` — `Source::Modrinth{url,sha1,sha512,size,local}` или `Source::File(path)`.
+    Файлы не с Modrinth: в zip — в `mods/`, в .mrpack — в `overrides/mods/` (в `modrinth.index.json` их нет).
+    Jar в архив кладутся без сжатия (`Stored`). Файл версии Modrinth выбирается по sha1 файла на диске.
+  - Мод сервера не с Modrinth (`ClientSide::Unknown`) идёт игрокам, если jar не говорит «только сервер»
+    (`environment: server` у Fabric, `displayTest = IGNORE_SERVER_VERSION`). Строки «передайте отдельно» больше нет.
+  - Сервер из сборки лаунчера (`meta.launcher_instance`, сборка жива и та же игра/загрузчик —
+    `Manager::pack_instance`): друзьям идут ВСЕ jar сборки (и клиентские — у владельца с ними работает), потом моды
+    сервера, которых в сборке нет (по sha1), потом «Замена OptiFine». Иначе — как раньше, только моды сервера.
+    `friendpack::FromInstance{name, mods_dir, index}` передаётся в `preview`/`build`.
+  - `Taken` — без повторов по проекту, sha1 и имени файла. Название файла не с Modrinth: из jar (`displayName`),
+    потому что лаунчер пишет в `hearth-mods.json` имя файла.
+  - `PackSummary`: новые `files` (что ляжет файлами) и `instance` (название сборки). В `FriendPack.tsx` — строки
+    про сборку и про файлы; галочка «по желанию» прячется у сервера из сборки, если выбирать не из чего.
+  - Проверка: `cargo test --lib live_instance_packs -- --ignored --nocapture` — BMC6: 288 модов, 48 файлами, .mrpack
+    99 МБ, ~5 с; test-1.21.4-fabric: 15 модов, все с Modrinth. Старый `live_build_packs` (Fabric) проходит.
+    Интерфейс — на имитации (обычный сервер и сервер из BMC6).
+  - Чего не делать: папку `config` сборки в архив не класть (личные настройки, размер) — только по просьбе владельца.
 - [ ] Этап 6: живая проверка на BMC6 и test-1.21.4-fabric, SPEC.md, выпуск релиза (Sonnet 5.5, medium)
 
 ## Что известно заранее

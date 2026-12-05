@@ -422,6 +422,10 @@ export const ru = {
     contents: (n: number) => `В сборке ${n} ${plural(n, "мод", "мода", "модов")}`,
     empty: "Игрокам ничего ставить не нужно: все моды сервера работают только на нём.",
     address: (a: string) => `Сервер ${a} сразу появится в списке серверов (в .mrpack).`,
+    instance: (name: string) =>
+      `Сервер сделан из сборки «${name}» Hearth Launcher: друзьям пойдут все её моды, и клиентские тоже, — как у вас.`,
+    files: (n: number, names: string) =>
+      `${n} ${plural(n, "мод", "мода", "модов")} не с Modrinth ${plural(n, "ляжет", "лягут", "лягут")} в сборку самими файлами: ${names}`,
     mrpack: "Скачать .mrpack",
     mrpackHint: "Prism Launcher, Modrinth App",
     zip: "Скачать zip",

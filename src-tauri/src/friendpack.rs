@@ -1,11 +1,16 @@
-//! Сборка модов для друзей (Fabric): те моды сервера, которые нужны игрокам,
-//! их зависимости и, по желанию, «Замена OptiFine».
+//! Сборка модов для друзей: те моды сервера, которые нужны игрокам, их
+//! зависимости и, по желанию, «Замена OptiFine». Если сервер сделан из сборки
+//! Hearth Launcher, друзьям идут все моды этой сборки (и клиентские тоже: у
+//! владельца с ними всё работает), плюс то, что потом поставили на сервер.
 //!
 //! Два формата:
-//! - `.mrpack` для Prism Launcher и Modrinth App: только ссылки на Modrinth с
-//!   хэшами, лаунчер сам скачает моды и Fabric. Внутри ещё `servers.dat`,
-//!   чтобы сервер сразу был в списке серверов.
+//! - `.mrpack` для Prism Launcher и Modrinth App: моды с Modrinth — ссылками с
+//!   хэшами (лаунчер сам скачает их и загрузчик), остальные — файлами в
+//!   `overrides/mods`. Внутри ещё `servers.dat`, чтобы сервер сразу был в списке.
 //! - zip для TLauncher и других: папка `mods` с самими jar и инструкция.
+//!
+//! Мод не с Modrinth идёт игрокам, если в самом jar не написано, что он только
+//! для сервера (`environment: server` у Fabric, `IGNORE_SERVER_VERSION` у Forge).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
@@ -18,6 +23,8 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
 use crate::error::{Error, Result};
+use crate::jarmeta::{self, JarMeta};
+use crate::launcher::IndexEntry;
 use crate::modrinth::{self, Version};
 use crate::mods::{self, ClientSide};
 use crate::net::{Checksum, Http};
@@ -66,6 +73,30 @@ pub struct PackSummary {
     pub optional_available: u32,
     /// Адрес сервера, который попадёт в список серверов (.mrpack).
     pub address: Option<String>,
+    /// Моды не с Modrinth: лягут в сборку самими файлами.
+    pub files: Vec<String>,
+    /// Сборка Hearth Launcher, из которой сделан сервер: её моды идут друзьям целиком.
+    pub instance: Option<String>,
+}
+
+/// Сборка лаунчера, из которой сделан сервер: друзьям — её моды.
+#[derive(Debug, Clone)]
+pub struct FromInstance {
+    /// Название сборки (для подписи в интерфейсе).
+    pub name: String,
+    /// Папка `mods` сборки.
+    pub mods_dir: PathBuf,
+    /// `hearth-mods.json`: названия модов.
+    pub index: HashMap<String, IndexEntry>,
+}
+
+/// Откуда берётся файл мода.
+#[derive(Debug, Clone)]
+enum Source {
+    /// Скачивается с Modrinth. `local` — тот же файл на диске: в zip копируем его, а не качаем.
+    Modrinth { url: String, sha1: String, sha512: Option<String>, size: u64, local: Option<PathBuf> },
+    /// Файла нет на Modrinth: кладём его в сборку целиком.
+    File(PathBuf),
 }
 
 /// Файл мода в сборке.
@@ -73,31 +104,105 @@ pub struct PackSummary {
 struct PackFile {
     title: String,
     filename: String,
-    url: String,
-    sha1: String,
-    sha512: Option<String>,
-    size: u64,
-    /// Тот же файл уже лежит на сервере: в zip копируем его, а не качаем.
-    local: Option<PathBuf>,
+    source: Source,
 }
 
 impl PackFile {
-    fn from_version(title: &str, v: &Version, local: Option<PathBuf>) -> Option<Self> {
-        let f = v.primary_file()?;
+    /// Файл версии: тот, что совпал по sha1 с файлом на диске, иначе основной.
+    fn from_version(title: &str, v: &Version, sha1: Option<&str>, local: Option<PathBuf>) -> Option<Self> {
+        let f = sha1
+            .and_then(|h| v.files.iter().find(|f| f.hashes.sha1.as_deref() == Some(h)))
+            .or_else(|| v.primary_file())?;
         Some(Self {
             title: title.to_string(),
             filename: f.filename.clone(),
-            url: f.url.clone(),
-            sha1: f.hashes.sha1.clone()?,
-            sha512: f.hashes.sha512.clone(),
-            size: f.size,
-            local,
+            source: Source::Modrinth {
+                url: f.url.clone(),
+                sha1: f.hashes.sha1.clone()?,
+                sha512: f.hashes.sha512.clone(),
+                size: f.size,
+                local,
+            },
         })
+    }
+
+    fn file(title: &str, filename: &str, path: PathBuf) -> Self {
+        Self { title: title.to_string(), filename: filename.to_string(), source: Source::File(path) }
+    }
+
+    fn is_file(&self) -> bool {
+        matches!(self.source, Source::File(_))
     }
 }
 
-/// Собирает список: моды сервера для игроков, их зависимости, «Замена OptiFine».
-async fn collect(http: &Http, meta: &ServerMeta, game_dir: &Path, opts: PackOptions) -> Result<(Vec<PackFile>, PackSummary)> {
+/// Jar из папки: имя, sha1 и метаданные.
+struct Jar {
+    file: String,
+    sha1: String,
+    meta: JarMeta,
+}
+
+impl Jar {
+    /// В самом jar написано, что он только для сервера.
+    fn server_only(&self) -> bool {
+        self.meta.fabric_environment.as_deref() == Some("server") || self.meta.display_test.as_deref() == Some("IGNORE_SERVER_VERSION")
+    }
+}
+
+async fn scan_jars(dir: &Path) -> Result<Vec<Jar>> {
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || -> Result<Vec<Jar>> {
+        Ok(mods::scan(&dir)?
+            .into_iter()
+            .map(|(file, sha1, _)| Jar { meta: jarmeta::read(&dir.join(&file)), file, sha1 })
+            .collect())
+    })
+    .await?
+}
+
+/// Название по имени файла: `sodium-0.6.jar` → `sodium-0.6`.
+fn title_from_file(file: &str) -> String {
+    if file.to_ascii_lowercase().ends_with(".jar") { file[..file.len() - 4].to_string() } else { file.to_string() }
+}
+
+/// Что уже лежит в сборке: проекты, файлы (sha1) и имена (чтобы два jar не
+/// легли в `mods` под одним именем).
+#[derive(Default)]
+struct Taken {
+    projects: HashSet<String>,
+    hashes: HashSet<String>,
+    names: HashSet<String>,
+}
+
+impl Taken {
+    /// Кладёт файл в сборку, если такого ещё нет.
+    fn push(&mut self, files: &mut Vec<PackFile>, file: PackFile, project: Option<&str>, sha1: Option<&str>) -> bool {
+        if project.is_some_and(|p| self.projects.contains(p))
+            || sha1.is_some_and(|h| self.hashes.contains(h))
+            || self.names.contains(&file.filename.to_lowercase())
+        {
+            return false;
+        }
+        self.projects.extend(project.map(str::to_string));
+        self.hashes.extend(sha1.map(str::to_string));
+        if let Source::Modrinth { sha1, .. } = &file.source {
+            self.hashes.insert(sha1.clone());
+        }
+        self.names.insert(file.filename.to_lowercase());
+        files.push(file);
+        true
+    }
+}
+
+/// Собирает список: моды сборки лаунчера (если сервер из неё), моды сервера
+/// для игроков, их зависимости, «Замена OptiFine».
+async fn collect(
+    http: &Http,
+    meta: &ServerMeta,
+    game_dir: &Path,
+    opts: PackOptions,
+    instance: Option<&FromInstance>,
+) -> Result<(Vec<PackFile>, PackSummary)> {
     if !meta.loader.is_modded() {
         return Err(Error::invalid("Сборка для друзей нужна только серверам с модами: плагины Paper ставить игрокам не нужно"));
     }
@@ -106,57 +211,102 @@ async fn collect(http: &Http, meta: &ServerMeta, game_dir: &Path, opts: PackOpti
     if !list.online {
         return Err(Error::Network("не удалось связаться с Modrinth".into()));
     }
-    // Версии модов сервера по хэшу: ссылки, sha512 и зависимости.
-    let hashes: Vec<String> = mods_hashes(&folder).await?;
-    let by_hash = modrinth::versions_by_hash(http, &hashes).await?;
-    let by_project: HashMap<String, Version> = by_hash.into_values().map(|v| (v.project_id.clone(), v)).collect();
-
-    let mut summary = PackSummary {
-        optional_available: list
-            .items
-            .iter()
-            .filter(|m| m.client_side == ClientSide::Optional && !server_side_only(m.project_id.as_deref()))
-            .count() as u32,
-        ..Default::default()
+    let server_jars = scan_jars(&folder).await?;
+    let instance_jars = match instance {
+        Some(inst) => scan_jars(&inst.mods_dir).await?,
+        None => Vec::new(),
     };
+    // Версии модов по хэшу: ссылки, sha512 и зависимости.
+    let hashes: Vec<String> = server_jars.iter().chain(&instance_jars).map(|j| j.sha1.clone()).collect();
+    let by_hash = modrinth::versions_by_hash(http, &hashes).await?;
+    // Для зависимостей: версия проекта, которая уже лежит на диске (на сервере или в сборке).
+    let mut on_disk: HashMap<String, (Version, String, PathBuf)> = HashMap::new();
+    for (jars, dir) in [(&server_jars, folder.clone())].into_iter().chain(instance.map(|i| (&instance_jars, i.mods_dir.clone()))) {
+        for jar in jars {
+            if let Some(v) = by_hash.get(&jar.sha1) {
+                on_disk.entry(v.project_id.clone()).or_insert_with(|| (v.clone(), jar.sha1.clone(), dir.join(&jar.file)));
+            }
+        }
+    }
+
+    let mut summary = PackSummary { instance: instance.map(|i| i.name.clone()), ..Default::default() };
     let mut files: Vec<PackFile> = Vec::new();
-    let mut taken: HashSet<String> = HashSet::new();
+    let mut taken = Taken::default();
     let mut deps: Vec<String> = Vec::new();
 
+    // Сборка лаунчера: всё, с чем играет владелец. Зависимости там уже есть.
+    if let Some(inst) = instance {
+        for jar in &instance_jars {
+            let path = inst.mods_dir.join(&jar.file);
+            // У файлов не с Modrinth лаунчер пишет в название имя файла: тогда лучше имя из jar.
+            let entry = inst.index.get(&jar.file);
+            let index_title = entry.map(|e| e.title.trim().to_string()).filter(|t| !t.is_empty());
+            let jar_name = jar.meta.name.as_ref().map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+            let title = if entry.is_some_and(|e| e.project_id.is_some()) { index_title.or(jar_name) } else { jar_name.or(index_title) }
+                .unwrap_or_else(|| title_from_file(&jar.file));
+            match by_hash.get(&jar.sha1) {
+                Some(v) => {
+                    if let Some(file) = PackFile::from_version(&title, v, Some(&jar.sha1), Some(path)) {
+                        taken.push(&mut files, file, Some(&v.project_id), Some(&jar.sha1));
+                    }
+                }
+                None => {
+                    taken.push(&mut files, PackFile::file(&title, &jar.file, path), None, Some(&jar.sha1));
+                }
+            }
+        }
+    }
+
+    // Моды сервера, которых в сборке нет.
+    let jar_of: HashMap<&str, &Jar> = server_jars.iter().map(|j| (j.file.as_str(), j)).collect();
     for item in &list.items {
+        let Some(jar) = jar_of.get(item.file.as_str()) else { continue };
+        // Защита ников (EasyAuth) и скины Ely.by работают только на сервере.
+        if taken.hashes.contains(&jar.sha1) || item.nick_protection || item.ely_skins {
+            continue;
+        }
+        let optional = item.client_side == ClientSide::Optional && !server_side_only(item.project_id.as_deref());
+        if optional {
+            summary.optional_available += 1;
+        }
+        let version = by_hash.get(&jar.sha1);
         let wanted = match item.client_side {
             ClientSide::Required => true,
             // Серверные оптимизации из пресета игрокам ни к чему, даже если автор пометил их «по желанию».
-            ClientSide::Optional => opts.optional && !server_side_only(item.project_id.as_deref()),
+            ClientSide::Optional => opts.optional && optional,
             ClientSide::ServerOnly => false,
-            ClientSide::Unknown => {
-                summary.skipped.push(format!("{}: файл не с Modrinth, если он нужен игрокам, передайте его отдельно", item.title));
-                false
-            }
+            // Нет данных Modrinth: решает сам jar.
+            ClientSide::Unknown => !jar.server_only(),
         };
-        // Защита ников (EasyAuth) и скины Ely.by работают только на сервере.
-        if !wanted || item.nick_protection || item.ely_skins {
+        if !wanted {
             continue;
         }
-        let Some(version) = item.project_id.as_ref().and_then(|p| by_project.get(p)) else { continue };
-        if let Some(file) = PackFile::from_version(&item.title, version, Some(folder.join(&item.file))) {
-            taken.insert(version.project_id.clone());
-            deps.extend(required(version));
-            files.push(file);
+        let path = folder.join(&item.file);
+        match version {
+            Some(v) => {
+                if let Some(file) = PackFile::from_version(&item.title, v, Some(&jar.sha1), Some(path)) {
+                    if taken.push(&mut files, file, Some(&v.project_id), Some(&jar.sha1)) {
+                        deps.extend(required(v));
+                    }
+                }
+            }
+            None => {
+                taken.push(&mut files, PackFile::file(&item.title, &item.file, path), None, Some(&jar.sha1));
+            }
         }
     }
 
     if opts.optifine {
         for (project, title) in OPTIFINE_PACK {
-            if taken.contains(*project) {
+            if taken.projects.contains(*project) {
                 continue;
             }
             match pick_client_version(http, meta, project).await? {
                 Some(v) => {
-                    if let Some(file) = PackFile::from_version(title, &v, None) {
-                        taken.insert(v.project_id.clone());
-                        deps.extend(required(&v));
-                        files.push(file);
+                    if let Some(file) = PackFile::from_version(title, &v, None, None) {
+                        if taken.push(&mut files, file, Some(&v.project_id), None) {
+                            deps.extend(required(&v));
+                        }
                     }
                 }
                 None => summary.skipped.push(format!("{title}: нет версии под {}", meta.game_version)),
@@ -164,30 +314,30 @@ async fn collect(http: &Http, meta: &ServerMeta, game_dir: &Path, opts: PackOpti
         }
     }
 
-    // Зависимости (обычно Fabric API): берём версию с сервера, если она там есть.
+    // Зависимости (обычно Fabric API): берём версию с диска, если она там есть.
     let mut depth = 0;
     while !deps.is_empty() && depth < 4 {
         let mut next = Vec::new();
         for dep in std::mem::take(&mut deps) {
-            if !taken.insert(dep.clone()) {
+            if taken.projects.contains(&dep) {
                 continue;
             }
-            let (version, local) = match by_project.get(&dep) {
-                Some(v) => {
-                    let local = list.items.iter().find(|m| m.project_id.as_deref() == Some(dep.as_str())).map(|m| folder.join(&m.file));
-                    (Some(v.clone()), local)
-                }
-                None => (pick_client_version(http, meta, &dep).await?, None),
+            let (version, sha1, local) = match on_disk.get(&dep) {
+                Some((v, sha1, path)) => (Some(v.clone()), Some(sha1.clone()), Some(path.clone())),
+                None => (pick_client_version(http, meta, &dep).await?, None, None),
             };
             let Some(version) = version else {
+                taken.projects.insert(dep.clone());
                 summary.skipped.push(format!("Зависимость {dep}: нет версии под {}", meta.game_version));
                 continue;
             };
             let title = modrinth::projects(http, &[dep.as_str()]).await?.into_iter().next().map(|p| p.title).unwrap_or(dep.clone());
-            next.extend(required(&version));
-            if let Some(file) = PackFile::from_version(&title, &version, local) {
-                files.push(file);
+            if let Some(file) = PackFile::from_version(&title, &version, sha1.as_deref(), local) {
+                if taken.push(&mut files, file, Some(&dep), sha1.as_deref()) {
+                    next.extend(required(&version));
+                }
             }
+            taken.projects.insert(dep);
         }
         deps = next;
         depth += 1;
@@ -195,6 +345,7 @@ async fn collect(http: &Http, meta: &ServerMeta, game_dir: &Path, opts: PackOpti
 
     files.sort_by_key(|f| f.title.to_lowercase());
     summary.mods = files.iter().map(|f| f.title.clone()).collect();
+    summary.files = files.iter().filter(|f| f.is_file()).map(|f| f.title.clone()).collect();
     Ok((files, summary))
 }
 
@@ -209,23 +360,6 @@ fn required(v: &Version) -> Vec<String> {
         .filter(|d| d.dependency_type == "required")
         .filter_map(|d| d.project_id.clone())
         .collect()
-}
-
-async fn mods_hashes(folder: &Path) -> Result<Vec<String>> {
-    let folder = folder.to_path_buf();
-    tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
-        use sha1::{Digest, Sha1};
-        let mut out = Vec::new();
-        let Ok(entries) = std::fs::read_dir(&folder) else { return Ok(out) };
-        for entry in entries.flatten() {
-            if entry.file_name().to_string_lossy().to_ascii_lowercase().ends_with(".jar") {
-                let data = std::fs::read(entry.path())?;
-                out.push(hex::encode(Sha1::digest(&data).as_slice()));
-            }
-        }
-        Ok(out)
-    })
-    .await?
 }
 
 /// Клиентская версия проекта под версию игры: релиз или бета (у Sodium под
@@ -249,23 +383,32 @@ async fn pick_client_version(http: &Http, meta: &ServerMeta, project: &str) -> R
 }
 
 /// Только посмотреть, что попадёт в сборку (без скачивания).
-pub async fn preview(http: &Http, meta: &ServerMeta, game_dir: &Path, opts: PackOptions, address: Option<String>) -> Result<PackSummary> {
-    let (_, mut summary) = collect(http, meta, game_dir, opts).await?;
+pub async fn preview(
+    http: &Http,
+    meta: &ServerMeta,
+    game_dir: &Path,
+    opts: PackOptions,
+    instance: Option<&FromInstance>,
+    address: Option<String>,
+) -> Result<PackSummary> {
+    let (_, mut summary) = collect(http, meta, game_dir, opts, instance).await?;
     summary.address = address;
     Ok(summary)
 }
 
 /// Собирает файл сборки в `dest`.
+#[allow(clippy::too_many_arguments)]
 pub async fn build(
     http: &Http,
     meta: &ServerMeta,
     game_dir: &Path,
     opts: PackOptions,
+    instance: Option<&FromInstance>,
     format: PackFormat,
     dest: &Path,
     address: Option<String>,
 ) -> Result<PackSummary> {
-    let (files, mut summary) = collect(http, meta, game_dir, opts).await?;
+    let (files, mut summary) = collect(http, meta, game_dir, opts, instance).await?;
     if files.is_empty() {
         return Err(Error::invalid("Игрокам ничего ставить не нужно: в сборку нечего положить"));
     }
@@ -274,23 +417,25 @@ pub async fn build(
         .clone()
         .ok_or_else(|| Error::invalid("Сервер ещё не установлен: запустите его хотя бы раз"))?;
 
-    // Для zip нужны сами файлы: с сервера или из кэша скачанных.
+    // Файлы, которые лягут в архив целиком: в zip — все (с диска или из кэша
+    // скачанных), в .mrpack — только моды не с Modrinth (в `overrides/mods`).
     let mut contents: Vec<(String, PathBuf)> = Vec::new();
-    if format == PackFormat::Zip {
-        let cache = http.cache_dir().join("pack-mods");
-        for f in &files {
-            let path = match &f.local {
-                Some(p) if p.is_file() => p.clone(),
-                _ => {
-                    let path = cache.join(format!("{}-{}", &f.sha1[..12.min(f.sha1.len())], f.filename));
-                    if !path.is_file() {
-                        http.download(&f.url, &path, Some(&Checksum::Sha1(f.sha1.clone())), |_, _| {}).await?;
-                    }
-                    path
+    let cache = http.cache_dir().join("pack-mods");
+    for f in &files {
+        let path = match &f.source {
+            Source::File(path) => path.clone(),
+            Source::Modrinth { .. } if format == PackFormat::Mrpack => continue,
+            Source::Modrinth { local: Some(p), .. } if p.is_file() => p.clone(),
+            Source::Modrinth { url, sha1, .. } => {
+                let path = cache.join(format!("{}-{}", &sha1[..12.min(sha1.len())], f.filename));
+                if !path.is_file() {
+                    http.download(url, &path, Some(&Checksum::Sha1(sha1.clone())), |_, _| {}).await?;
                 }
-            };
-            contents.push((f.filename.clone(), path));
-        }
+                path
+            }
+        };
+        let folder = if format == PackFormat::Mrpack { "overrides/mods" } else { "mods" };
+        contents.push((format!("{folder}/{}", f.filename), path));
     }
 
     let name = format!("{} — моды", meta.name);
@@ -305,6 +450,8 @@ pub async fn build(
         let result = (|| -> Result<()> {
             let mut zip = ZipWriter::new(std::io::BufWriter::new(std::fs::File::create(&part)?));
             let o = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            // Jar уже сжаты: второй раз жать — только время терять.
+            let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
             if let Some(index) = &index {
                 zip.start_file("modrinth.index.json", o)?;
                 zip.write_all(serde_json::to_string_pretty(index).expect("json").as_bytes())?;
@@ -316,10 +463,10 @@ pub async fn build(
                 zip.start_file("КАК УСТАНОВИТЬ.txt", o)?;
                 zip.write_all(readme.as_bytes())?;
                 zip.add_directory("mods/", o)?;
-                for (filename, path) in &contents {
-                    zip.start_file(format!("mods/{filename}"), o)?;
-                    std::io::copy(&mut std::fs::File::open(path)?, &mut zip)?;
-                }
+            }
+            for (name, path) in &contents {
+                zip.start_file(name.as_str(), stored)?;
+                std::io::copy(&mut std::fs::File::open(path)?, &mut zip)?;
             }
             zip.finish()?.flush()?;
             Ok(())
@@ -337,22 +484,24 @@ pub async fn build(
 }
 
 /// `modrinth.index.json` по спецификации формата `.mrpack` (formatVersion 1).
+/// Моды не с Modrinth сюда не входят: они лежат в `overrides/mods`.
 fn mrpack_index(meta: &ServerMeta, name: &str, loader_version: &str, files: &[PackFile]) -> serde_json::Value {
     let files: Vec<serde_json::Value> = files
         .iter()
-        .map(|f| {
+        .filter_map(|f| {
+            let Source::Modrinth { url, sha1, sha512, size, .. } = &f.source else { return None };
             let mut hashes = BTreeMap::new();
-            hashes.insert("sha1", f.sha1.clone());
-            if let Some(h) = &f.sha512 {
+            hashes.insert("sha1", sha1.clone());
+            if let Some(h) = sha512 {
                 hashes.insert("sha512", h.clone());
             }
-            json!({
+            Some(json!({
                 "path": format!("mods/{}", f.filename),
                 "hashes": hashes,
                 "env": { "client": "required", "server": "unsupported" },
-                "downloads": [f.url],
-                "fileSize": f.size,
-            })
+                "downloads": [url],
+                "fileSize": size,
+            }))
         })
         .collect();
     json!({
@@ -444,6 +593,96 @@ mod tests {
         assert_eq!(&dat[dat.len() - 2..], &[0, 0]);
     }
 
+    fn modrinth_file(title: &str, filename: &str, sha1: &str) -> PackFile {
+        PackFile {
+            title: title.into(),
+            filename: filename.into(),
+            source: Source::Modrinth { url: format!("https://cdn/{filename}"), sha1: sha1.into(), sha512: None, size: 1, local: None },
+        }
+    }
+
+    #[test]
+    fn taken_skips_duplicates() {
+        let mut taken = Taken::default();
+        let mut files = Vec::new();
+        assert!(taken.push(&mut files, modrinth_file("A", "a.jar", "h1"), Some("pA"), Some("h1")));
+        // Тот же проект другой версией, тот же файл по хэшу, то же имя файла.
+        assert!(!taken.push(&mut files, modrinth_file("A2", "a2.jar", "h2"), Some("pA"), Some("h2")));
+        assert!(!taken.push(&mut files, PackFile::file("копия", "copy.jar", "x".into()), None, Some("h1")));
+        assert!(!taken.push(&mut files, PackFile::file("B", "A.JAR", "x".into()), None, Some("h3")));
+        assert!(taken.push(&mut files, PackFile::file("C", "c.jar", "x".into()), None, Some("h4")));
+        assert_eq!(files.len(), 2);
+    }
+
+    #[test]
+    fn mrpack_index_leaves_files_to_overrides() {
+        let meta: ServerMeta = serde_json::from_value(json!({
+            "id": "x", "name": "Тест", "loader": "neoforge", "gameVersion": "26.1.2",
+            "memoryMb": 2048, "port": 25565, "eulaAcceptedAt": null, "createdAt": "2026-11-23T00:00:00Z"
+        }))
+        .unwrap();
+        let files = [modrinth_file("A", "a.jar", "h1"), PackFile::file("Свой мод", "own.jar", "own.jar".into())];
+        let index = mrpack_index(&meta, "n", "26.1.2.130", &files);
+        let listed = index["files"].as_array().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0]["path"], "mods/a.jar");
+        assert_eq!(index["dependencies"]["neoforge"], "26.1.2.130");
+    }
+
+    /// Сборка для друзей из настоящих сборок Hearth Launcher (сервер пустой):
+    /// `cargo test --lib live_instance_packs -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore]
+    async fn live_instance_packs() {
+        let root = crate::launcher::default_root().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let http = Http::new(dir.path().join("cache")).unwrap();
+        for (id, format) in [("bmc6", PackFormat::Mrpack), ("test-1.21.4-fabric", PackFormat::Zip)] {
+            let Ok(inst_dir) = crate::launcher::instance_dir(&root, id) else {
+                println!("{id}: сборки нет");
+                continue;
+            };
+            let inst = crate::launcher::instance(&root, id).unwrap();
+            let game = dir.path().join(id);
+            std::fs::create_dir_all(game.join("mods")).unwrap();
+            let meta: ServerMeta = serde_json::from_value(json!({
+                "id": id, "name": inst.name, "loader": inst.loader, "gameVersion": inst.game_version,
+                "loaderVersion": inst.loader_version, "memoryMb": 2048, "port": 25565, "eulaAcceptedAt": null,
+                "createdAt": "2026-11-23T00:00:00Z"
+            }))
+            .unwrap();
+            let from = FromInstance { name: inst.name.clone(), mods_dir: inst_dir.join("mods"), index: crate::launcher::mod_index(&inst_dir) };
+            let opts = PackOptions { optional: true, optifine: false };
+            let started = std::time::Instant::now();
+            let dest = dir.path().join(format!("{id}.pack"));
+            let summary = build(&http, &meta, &game, opts, Some(&from), format, &dest, Some("play.example.net".into())).await.unwrap();
+            let size = std::fs::metadata(&dest).unwrap().len();
+            println!(
+                "{id}: модов {}, из них файлами {}, {} МБ, {:.1} с; пропущено: {:?}\n  файлами: {:?}",
+                summary.mods.len(),
+                summary.files.len(),
+                size / 1_000_000,
+                started.elapsed().as_secs_f32(),
+                summary.skipped,
+                summary.files
+            );
+            assert_eq!(summary.mods.len() as u32, inst.mod_count, "все моды сборки в сборке для друзей");
+            let mut archive = zip::ZipArchive::new(std::fs::File::open(&dest).unwrap()).unwrap();
+            let names: Vec<String> = archive.file_names().filter_map(|n| n.ok().map(|n| n.to_string())).collect();
+            if format == PackFormat::Mrpack {
+                let mut index = String::new();
+                std::io::Read::read_to_string(&mut archive.by_name("modrinth.index.json").unwrap(), &mut index).unwrap();
+                let index: serde_json::Value = serde_json::from_str(&index).unwrap();
+                let linked = index["files"].as_array().unwrap().len();
+                let overrides = names.iter().filter(|n| n.starts_with("overrides/mods/")).count();
+                assert_eq!(linked + overrides, summary.mods.len());
+                assert_eq!(overrides, summary.files.len());
+            } else {
+                assert_eq!(names.iter().filter(|n| n.starts_with("mods/") && n.ends_with(".jar")).count(), summary.mods.len());
+            }
+        }
+    }
+
     #[tokio::test]
     #[ignore]
     async fn live_build_packs() {
@@ -460,14 +699,14 @@ mod tests {
         }))
         .unwrap();
         let opts = PackOptions { optional: true, optifine: true };
-        let summary = preview(&http, &meta, &game, opts, None).await.unwrap();
+        let summary = preview(&http, &meta, &game, opts, None, None).await.unwrap();
         println!("{summary:#?}");
         assert!(summary.mods.iter().any(|m| m.contains("Voice")), "мод «по желанию» в сборке");
         assert!(summary.mods.iter().any(|m| m == "Sodium"), "замена OptiFine");
         assert!(!summary.mods.iter().any(|m| m == "Lithium"), "серверная оптимизация не попала");
 
         let mrpack = dir.path().join("pack.mrpack");
-        build(&http, &meta, &game, opts, PackFormat::Mrpack, &mrpack, Some("play.example.net".into())).await.unwrap();
+        build(&http, &meta, &game, opts, None, PackFormat::Mrpack, &mrpack, Some("play.example.net".into())).await.unwrap();
         let mut archive = zip::ZipArchive::new(std::fs::File::open(&mrpack).unwrap()).unwrap();
         let mut index = String::new();
         std::io::Read::read_to_string(&mut archive.by_name("modrinth.index.json").unwrap(), &mut index).unwrap();
@@ -477,7 +716,7 @@ mod tests {
         assert!(archive.by_name("overrides/servers.dat").is_ok());
 
         let zip_path = dir.path().join("pack.zip");
-        build(&http, &meta, &game, opts, PackFormat::Zip, &zip_path, None).await.unwrap();
+        build(&http, &meta, &game, opts, None, PackFormat::Zip, &zip_path, None).await.unwrap();
         let archive = zip::ZipArchive::new(std::fs::File::open(&zip_path).unwrap()).unwrap();
         let names: Vec<String> = archive.file_names().filter_map(|n| n.ok().map(|n| n.to_string())).collect();
         println!("{names:?}");
