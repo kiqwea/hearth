@@ -134,7 +134,7 @@ fn require_folder(loader: Loader) -> Result<&'static str> {
 }
 
 /// Jar-файлы в папке с их sha1 и размером.
-fn scan(folder: &Path) -> Result<Vec<(String, String, u64)>> {
+pub(crate) fn scan(folder: &Path) -> Result<Vec<(String, String, u64)>> {
     use sha1::{Digest, Sha1};
     use std::io::Read;
     let Ok(entries) = std::fs::read_dir(folder) else {

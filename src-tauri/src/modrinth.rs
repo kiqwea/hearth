@@ -19,6 +19,10 @@ pub struct Version {
     pub version_number: String,
     #[serde(default)]
     pub version_type: String,
+    /// Где нужна версия: `client_and_server`, `client_only`, `server_only`,
+    /// `client_only_server_optional`, `singleplayer_only` и т.п. Пусто у старых ответов.
+    #[serde(default)]
+    pub environment: String,
     pub files: Vec<VersionFile>,
     #[serde(default)]
     pub dependencies: Vec<Dependency>,

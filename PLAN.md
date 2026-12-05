@@ -1,0 +1,67 @@
+# Сервер из сборки Hearth Launcher
+
+В мастере создания сервера появляется вариант «Из сборки Hearth Launcher». Hearth показывает сборки лаунчера, игрок
+выбирает одну, и Hearth создаёт сервер под неё: та же версия игры и загрузчик, моды сами раскладываются на «на сервер
+и всем» и «только у тебя», нужные копируются, пробный запуск убирает моды, которые роняют сервер.
+
+- [x] Этап 1: ядро: чтение сборок лаунчера и раскладка модов «сервер / только у игрока» (Opus 5.5, high)
+  - `launcher.rs`: `default_root()` (`%APPDATA%\.hearth`, macOS `~/Library/Application Support/hearth`),
+    `instances(root)` (недавние первыми, битые пропускаются), `instance(root, id)`, `instance_dir`, `mod_index`.
+    `LauncherInstance.loader_version`: `loaderVersion` из hearth.json, иначе из `installed.versionId`
+    (`fabric-loader-<v>-<игра>`, `<игра>-forge-<v>`, `neoforge-<v>`), если установка не устарела.
+  - `jarmeta.rs`: `read(path) -> JarMeta` — id модов, обязательные зависимости с `side`, `fabric_environment`,
+    `display_test`, `client_side_deps` (все зависимости от игры/загрузчика `side="CLIENT"`), `only_client_mixins`.
+    Новая зависимость `toml = 1`.
+  - `modsort.rs`: `sort(http, mods_dir, index) -> ModSort { mods: Vec<SortedMod>, online }`. `Place`:
+    `everyone` / `serverOnly` / `playerOnly` (`on_server()`), `sure`, `Reason` (tagged `kind`: `modrinth`,
+    `modFile`, `knownClientMod`, `requiredBy{title}`, `needsClientMod{title}`, `unknown`). У `SortedMod` есть
+    `mod_ids` — для этапа 3 (виноватый мод по id из лога).
+  - Порядок правил: `KNOWN_CLIENT` (id модов) → Modrinth: `server_side=unsupported` → игроку, `client_side=unsupported`
+    → только сервер, затем `environment` версии (`client_only`, `client_only_server_optional`, `singleplayer_only` →
+    игроку; `server_only`, `dedicated_server_only` → сервер; остальные известные → всем) → метаданные jar → «не
+    уверен, на сервер». Потом зависимости: нужное серверному моду тянется на сервер (кроме зависимостей
+    `side="CLIENT"`); неопознанный мод, требующий клиентский, становится клиентским; затем ещё раз подтяжка.
+  - `modrinth::Version.environment` (поле есть в v2 `version_files`). `mods::scan` теперь `pub(crate)`.
+  - Сверка с эталоном (`cargo test --lib bmc6_reference -- --ignored --nocapture`): 285 из 288 по границе
+    «ставить на сервер / нет», все 192 нужных серверу мода на сервере. Лишние на сервере: Map Distance Fix, REI,
+    ScalableLux (последний роняет сервер — его должен убрать этап 3). Без `KNOWN_CLIENT` — 283 из 288.
+    «Не уверен» — 39 модов.
+  - Чего не делать: не разбирать классы ради `@Mod(dist=CLIENT)` (дорого, выигрыш один мод); правило «только
+    клиентские mixin» слабое (у библиотеки Framework так же) — оно и `IGNORE_ALL_VERSION` дают `sure=false`,
+    а подтяжка зависимостей возвращает библиотеки на сервер.
+- [ ] Этап 2: ядро: создание сервера из сборки: точная версия загрузчика, копирование модов и настроек (Sonnet 5.5, high)
+- [ ] Этап 3: ядро: пробный запуск с поиском виноватого мода в логе и повтором (Opus 5.5, high)
+- [ ] Этап 4: интерфейс мастера: выбор сборки, экран раскладки с ручной правкой, ход установки и итог (Sonnet 5.5, medium)
+- [ ] Этап 5: сборка для друзей: моды не с Modrinth тоже попадают (zip и overrides в .mrpack) (Sonnet 5.5, medium)
+- [ ] Этап 6: живая проверка на BMC6 и test-1.21.4-fabric, SPEC.md, выпуск релиза (Sonnet 5.5, medium)
+
+## Что известно заранее
+
+- Лаунчер — соседний проект `Desktop\Hearth launcher` (крейт `crates/hearth-core`). Hearth его не меняет и не
+  подключает как зависимость: читаем только файлы (решение владельца 2026-12-05: никаких кнопок в лаунчере).
+- Данные лаунчера: `%APPDATA%\.hearth` (на macOS `~/Library/Application Support/hearth`). Сборки —
+  `instances\<id>\`:
+  - `hearth.json`: `name`, `gameVersion`, `loader` (`vanilla`/`fabric`/`forge`/`neoForge`, camelCase),
+    `installed.versionId` (например `neoforge-26.1.2.130`) — отсюда точная версия загрузчика;
+  - `mods\` — jar (бывают и `.disabled`, их пропускать);
+  - `hearth-mods.json` — `{ "<файл.jar>": { projectId, title, description, iconUrl, version, versionId } }` для
+    модов, поставленных из Modrinth; для остальных записи нет;
+  - `config\`, `defaultconfigs\` — настройки модов.
+- В лаунчере сейчас две сборки: `bmc6` (NeoForge 26.1.2, 288 модов) и `test-1.21.4-fabric`.
+- Эталон для проверки раскладки: `Desktop\BMC6 - какие моды куда.txt` — владелец разложил BMC6 вручную и
+  проверил запуском настоящего сервера 02.12.2026 (148 модов «на сервере и у игроков», остальное — в других
+  разделах файла). Раскладка этапа 1 сверяется с ним.
+- Hearth уже умеет: `mods.rs` (`ClientSide` из Modrinth, опознание jar по sha1), `friendpack.rs` (сборка для
+  друзей), `servers::CreateServerRequest` (версии загрузчика в нём нет — ставится последняя), мастер
+  `src/screens/wizard/Wizard.tsx` (шаги «Сервер» → «Установка», последний шаг установки — первый запуск).
+
+## Подсказки к этапам
+
+- Этап 1. Порядок источников: `client_side`/`server_side` проекта на Modrinth (по `projectId` из
+  `hearth-mods.json`, иначе по sha1) → метаданные внутри jar (`fabric.mod.json` `environment`;
+  `META-INF/neoforge.mods.toml` / `mods.toml`: `displayTest`, `side` у зависимостей, признаки клиентского мода) →
+  небольшой встроенный список известных клиентских модов. Зависимости мода «на сервер» тоже идут на сервер.
+  «Не уверен» по умолчанию идёт на сервер — его проверит пробный запуск этапа 3.
+- Этап 3. Опираться на настоящие отчёты падений NeoForge/Fabric/Forge (клиентский класс на выделенном сервере,
+  нехватка зависимости, ошибка загрузки мода). Виноватый мод уходит из `mods` в отдельную папку, не удаляется.
+  Ограничить число повторов.
