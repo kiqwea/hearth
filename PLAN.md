@@ -49,7 +49,40 @@
     ~2 с (первый раз дольше: антивирус); test-1.21.4-fabric — 6 модов.
   - Для этапа 4: если в сборке уже есть SkinRestorer, галочку «скины Ely.by» лучше не предлагать (Hearth поставит
     второй мод).
-- [ ] Этап 3: ядро: пробный запуск с поиском виноватого мода в логе и повтором (Opus 5.5, high)
+- [x] Этап 3: ядро: пробный запуск с поиском виноватого мода в логе и повтором (Opus 5.5, high)
+  - `trialrun.rs` (только разбор и файлы): `scan_mods(dir) -> Vec<ModFile{file,title,mod_ids}>`,
+    `diagnose(texts, mods, started) -> Diagnosis{suspects, missing, problem}`, `disable` (в `mods-disabled`),
+    `read_since`, `crash_report_since`. Типы для интерфейса: `TrialReport{ok, attempts, removed, added, problem,
+    cancelled}`, `TrialMod{file,title,reason,sure}`, `TrialReason` (tagged `kind`: `clientOnly`,
+    `missingDependency{dependency}`, `incompatible{dependency}`, `failedToLoad`, `mixinFailed`, `crashed`,
+    `neededBy{title}`), у причины есть `describe()` по-русски.
+  - Правила разбора — в шапке `trialrun.rs`. Мод узнаётся по `TRANSFORMER/id@`, по `[файл.jar` в стеке и по имени
+    mixin-метода `handler$abc000$id$…`; хвост строки стека ` {…mixin… from mod x}` отбрасывается (там все моды
+    класса). Предупреждения `[mixin/]` и `/WARN]` не считаются. Догадка по стеку (`sure=false`) — только если точных
+    находок нет, и убирается одна за попытку.
+  - `manager::trial_run(id) -> TrialReport` (команда `trial_run_server`): `start` → ждём «Done» + 15 с
+    (`TRIAL_SETTLE`), выход процесса, зависание (молчит 5 мин — `kill`) или отмену пользователем (`stop`/`kill`
+    помечают `trial_cancel`; свои остановки — через `stop_server`/`kill_server`). Затем разбор консоли,
+    `logs/latest.log` и свежего `crash-reports/*.txt`. Нет находок после «Done» — успех, сервер остаётся работать.
+    Иначе: недостающая зависимость, если есть в сборке (`meta.launcher_instance`), копируется на сервер (одна на
+    всех требующих, повторно не кладётся); нет — убирается требующий мод; виноватые — в `mods-disabled`. Не больше
+    8 попыток (`TRIAL_ATTEMPTS`). Убран мод защиты ников/скинов — выключается в `ServerMeta`.
+  - Событие `Event::Trial(TrialEvent{serverId, attempt, maxAttempts, message})` — ход для мастера этапа 4.
+    Строки «Убран/Добавлен…» пишутся в консоль сразу после неудачной попытки (интерфейс консоль при запуске не
+    чистит — второй раз не писать).
+  - Важное из живых логов: ScalableLux сервер НЕ роняет — пишет `NoClassDefFoundError: net/minecraft/client/…` и
+    сервер запускается (а свет сломан); REI так же падает в `LocalPlayer` уже после «Done». Поэтому клиентский код
+    ищется и после удачного старта. ScalableLux срабатывает не всегда — только при некоторых блоках (без Waystones и
+    KleeSlabs ошибки не было).
+  - Проверка: юнит-тесты на настоящих выдержках (`testdata/trial/`: ScalableLux на NeoForge, отчёт о падении e4mc) и
+    на образцах форматов Forge/Fabric; `cargo test --lib real_logs -- --ignored` — на 13 тыс. строк рабочего BMC6
+    ложных виноватых нет; `cargo test --test live trial_run_bmc6 -- --ignored --nocapture` — копия рабочего BMC6 без
+    Balm, плюс ScalableLux, REI, Map Distance Fix: 3 запуска, ~1,5 мин, Balm доложен, ScalableLux и REI убраны,
+    Map Distance Fix остался (не мешает), сервер работает.
+  - Не проверено вживую: форматы Fabric (запуск скачанного сервера Fabric в черновой папке не разрешили) — сделать
+    на этапе 6 через Hearth на test-1.21.4-fabric (это сборка 26.3).
+  - Чего не делать: не искать «клиентский код» по `ClassNotFoundException` из предупреждений mixin («@Mixin target …
+    was not found») — так ведут себя рабочие моды (Open Parties and Claims).
 - [ ] Этап 4: интерфейс мастера: выбор сборки, экран раскладки с ручной правкой, ход установки и итог (Sonnet 5.5, medium)
 - [ ] Этап 5: сборка для друзей: моды не с Modrinth тоже попадают (zip и overrides в .mrpack) (Sonnet 5.5, medium)
 - [ ] Этап 6: живая проверка на BMC6 и test-1.21.4-fabric, SPEC.md, выпуск релиза (Sonnet 5.5, medium)

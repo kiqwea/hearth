@@ -13,6 +13,7 @@ use crate::launcher::LauncherInstance;
 use crate::modsort::ModSort;
 use crate::mods::{self, ModList, ModSearch};
 use crate::presets::{PregenStatus, PresetResult};
+use crate::trialrun::TrialReport;
 use crate::upgrade::{UpdateInfo, UpdatePlan, UpdateResult};
 use crate::config::AppConfig;
 use crate::error::{Error, Result};
@@ -39,6 +40,7 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         list_launcher_instances,
         sort_launcher_mods,
         create_server_from_instance,
+        trial_run_server,
         update_server,
         delete_server,
         install_server,
@@ -348,6 +350,11 @@ async fn sort_launcher_mods(state: State<'_, AppState>, instance_id: String) -> 
 #[tauri::command]
 async fn create_server_from_instance(state: State<'_, AppState>, request: CreateFromInstanceRequest) -> Result<ServerMeta> {
     state.manager.create_from_instance(request).await
+}
+
+#[tauri::command]
+async fn trial_run_server(state: State<'_, AppState>, id: String) -> Result<TrialReport> {
+    state.manager.trial_run(&id).await
 }
 
 #[tauri::command]

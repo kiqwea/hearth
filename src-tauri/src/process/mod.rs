@@ -82,6 +82,11 @@ impl ConsoleBuffer {
         self.lines.iter().cloned().collect()
     }
 
+    /// Номер следующей строки: растёт, пока сервер что-то пишет.
+    pub fn next_seq(&self) -> u64 {
+        self.next_seq
+    }
+
     /// Очищает строки, но не сбрасывает нумерацию.
     pub fn clear(&mut self) {
         self.lines.clear();

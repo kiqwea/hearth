@@ -1049,3 +1049,101 @@ async fn live_skins_neoforge() {
 async fn live_skins_forge() {
     run_skins(Loader::Forge, "skinrestorer").await;
 }
+
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap().flatten() {
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+}
+
+/// Пробный запуск на настоящем NeoForge: копия рабочего сервера BMC6 из Hearth
+/// (уже установленного, ничего не скачивается), из которой убрана библиотека
+/// Balm и в которую добавлены ScalableLux, REI и Map Distance Fix из сборки
+/// лаунчера. Hearth должен доложить Balm из сборки, убрать ScalableLux (лезет в
+/// клиентский код) и оставить сервер работать.
+/// `cargo test --test live trial_run_bmc6 -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn trial_run_bmc6() {
+    let local = std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap());
+    let roaming = std::path::PathBuf::from(std::env::var("APPDATA").unwrap());
+    let source = local.join("Hearth/servers/bmc6-server-e8509b");
+    let instance_mods = roaming.join(".hearth/instances/bmc6/mods");
+    // Java та же, что у Hearth: данные Hearth только читаются.
+    let shared = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("hearth-live");
+    let paths = Paths::new(shared.join("config"), local.join("Hearth"));
+    let http = Http::new(shared.join("cache")).unwrap();
+    let servers = tempfile::tempdir().unwrap();
+    let sink = Arc::new(PrintSink::default());
+    let manager = test_manager(&paths, &http, servers.path(), sink.clone());
+
+    let source_meta: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(source.join("server.json")).unwrap()).unwrap();
+    let store = manager.store();
+    let mut meta = store
+        .create(CreateServerRequest {
+            name: "BMC6 пробный".into(),
+            loader: Loader::NeoForge,
+            game_version: "26.1.2".into(),
+            memory_mb: 6144,
+            port: Some(free_port()),
+            game_mode: GameMode::Survival,
+            difficulty: Difficulty::Normal,
+            max_players: 4,
+            seed: Some("hearth".into()),
+            eula_accepted: true,
+            pirate_mode: false,
+            nick_protection: false,
+            ely_skins: false,
+        })
+        .await
+        .unwrap();
+    let game = store.game_dir(&meta.id);
+    for dir in ["libraries", "mods", "config", "defaultconfigs"] {
+        copy_dir(&source.join("server").join(dir), &game.join(dir));
+    }
+    std::fs::copy(source.join("server/user_jvm_args.txt"), game.join("user_jvm_args.txt")).unwrap();
+    std::fs::remove_file(game.join("mods/balm-neoforge-26.1.2-26.1.2.15.jar")).unwrap();
+    for extra in [
+        "ScalableLux-0.2.0+neoforge.cd0897f-all.jar",
+        "RoughlyEnoughItems-26.1.819.jar",
+        "mapdistancefix-neoforge-1.1.2+mc26.jar",
+    ] {
+        std::fs::copy(instance_mods.join(extra), game.join("mods").join(extra)).unwrap();
+    }
+    meta.installed = true;
+    meta.jar = source_meta["jar"].as_str().map(String::from);
+    meta.java_major = Some(25);
+    meta.loader_version = Some("26.1.2.130".into());
+    meta.launcher_instance = Some("bmc6".into());
+    store.save(&meta).await.unwrap();
+
+    let started = Instant::now();
+    let report = manager.trial_run(&meta.id).await.unwrap();
+    println!("== итог за {:?}: {report:#?}", started.elapsed());
+    let trial: Vec<String> = sink
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|e| match e {
+            Event::Trial(t) => Some(format!("{}/{}: {}", t.attempt, t.max_attempts, t.message)),
+            _ => None,
+        })
+        .collect();
+    println!("== события: {trial:#?}");
+    if manager.status(&meta.id) == ServerStatus::Running {
+        manager.stop(&meta.id, STOP_TIMEOUT).await.unwrap();
+    }
+    assert!(report.ok, "сервер не запустился");
+    assert!(report.added.iter().any(|m| m.file.starts_with("balm-")), "Balm не доложен");
+    assert!(!report.removed.iter().any(|m| m.file.starts_with("waystones")), "Waystones убран зря: Balm доложен");
+    assert!(report.removed.iter().any(|m| m.file.starts_with("ScalableLux")), "ScalableLux не убран");
+    assert!(game.join("mods-disabled/ScalableLux-0.2.0+neoforge.cd0897f-all.jar").is_file());
+}

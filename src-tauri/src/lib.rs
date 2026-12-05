@@ -29,6 +29,7 @@ pub mod servers;
 pub mod skins;
 pub mod system;
 pub mod tunnel;
+pub mod trialrun;
 pub mod upgrade;
 pub mod watchdog;
 

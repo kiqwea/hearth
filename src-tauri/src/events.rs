@@ -35,6 +35,8 @@ pub enum Event {
     Stats(crate::players::StatsEvent),
     /// Началось или закончилось копирование мира; список копий мог измениться.
     Backups(BackupsEvent),
+    /// Ход пробного запуска сервера из сборки: попытка и что сделано.
+    Trial(TrialEvent),
 }
 
 #[derive(Serialize, Clone, Debug, TS)]
@@ -44,6 +46,17 @@ pub struct BackupsEvent {
     pub server_id: String,
     /// Копия делается прямо сейчас.
     pub in_progress: bool,
+}
+
+#[derive(Serialize, Clone, Debug, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct TrialEvent {
+    pub server_id: String,
+    /// Номер запуска, с 1.
+    pub attempt: u32,
+    pub max_attempts: u32,
+    pub message: String,
 }
 
 #[derive(Serialize, Clone, Debug, TS)]

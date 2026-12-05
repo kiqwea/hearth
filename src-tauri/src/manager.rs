@@ -23,7 +23,7 @@ use ts_rs::TS;
 
 use crate::error::{Error, Result};
 use crate::events::{
-    BackupsEvent, ConsoleEvent, Event, EventSink, InstallEvent, InstallProgress, InstallStage, StatusEvent,
+    BackupsEvent, ConsoleEvent, Event, EventSink, InstallEvent, InstallProgress, InstallStage, StatusEvent, TrialEvent,
 };
 use crate::java::{self, JavaManager};
 use crate::net::Http;
@@ -44,6 +44,7 @@ use crate::modsort::{self, ModSort};
 use crate::mods::{self, ModList, ModSearch};
 use crate::pirate;
 use crate::skins;
+use crate::trialrun::{self, TrialMod, TrialReason, TrialReport};
 use crate::presets::{self, PregenStatus, PresetResult};
 use crate::upgrade::{ModCompat, ModCompatStatus, UpdateInfo, UpdatePlan, UpdateResult};
 use crate::players::{self, PlayerAction, PlayerInfo, ServerStats, StatsEvent, StatsSample};
@@ -125,6 +126,10 @@ struct Inner {
     stats: HashMap<String, ServerStats>,
     /// Замеры для графиков: последний час работы (после остановки остаются до следующего запуска).
     history: HashMap<String, std::collections::VecDeque<StatsSample>>,
+    /// Серверы, у которых идёт пробный запуск.
+    trials: HashSet<String>,
+    /// Пользователь остановил сервер во время пробного запуска: больше не пробовать.
+    trial_cancel: HashSet<String>,
 }
 
 /// Сколько замеров хранить для графиков: час при замере раз в 5 секунд.
@@ -204,6 +209,39 @@ impl Drop for BackupGuard<'_> {
     fn drop(&mut self) {
         self.manager.lock().backing_up.remove(&self.id);
         self.manager.emit_backups(&self.id, false);
+    }
+}
+
+/// Пробный запуск: сколько раз запускать сервер, убирая мешающие моды.
+pub const TRIAL_ATTEMPTS: u32 = 8;
+/// Сколько ждать после «Done»: не упадёт ли сервер сразу.
+const TRIAL_SETTLE: Duration = Duration::from_secs(15);
+/// Сервер при запуске молчит столько — считаем, что завис.
+const TRIAL_SILENCE: Duration = Duration::from_secs(5 * 60);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrialOutcome {
+    /// Дошёл до «Done» и не упал.
+    Ready,
+    /// Процесс завершился сам.
+    Exited,
+    /// Завис, процесс завершён Hearth.
+    Hung,
+    /// Пользователь остановил сервер.
+    Cancelled,
+}
+
+/// Снимает отметку «идёт пробный запуск».
+struct TrialGuard<'a> {
+    manager: &'a ServerManager,
+    id: String,
+}
+
+impl Drop for TrialGuard<'_> {
+    fn drop(&mut self) {
+        let mut inner = self.manager.lock();
+        inner.trials.remove(&self.id);
+        inner.trial_cancel.remove(&self.id);
     }
 }
 
@@ -1900,6 +1938,301 @@ impl ServerManager {
         }
     }
 
+    // ---- пробный запуск сервера из сборки ----
+
+    fn emit_trial(&self, id: &str, attempt: u32, message: impl Into<String>) {
+        self.sink.emit(Event::Trial(TrialEvent {
+            server_id: id.to_string(),
+            attempt,
+            max_attempts: TRIAL_ATTEMPTS,
+            message: message.into(),
+        }));
+    }
+
+    fn console_seq(&self, id: &str) -> u64 {
+        self.lock().consoles.get(id).map_or(0, ConsoleBuffer::next_seq)
+    }
+
+    /// Ждёт, пока процесс сервера завершится (не дольше двух минут).
+    async fn wait_stopped(&self, id: &str) {
+        if let Some(running) = self.running(id) {
+            let _ = wait_exit(&running, Duration::from_secs(120)).await;
+        }
+    }
+
+    /// Пробный запуск сервера из сборки. Сервер запускается; если он упал или
+    /// запустился, но мод полез в клиентский код, по логу и отчёту о падении
+    /// ищется виноватый мод. Он уходит в `mods-disabled` (не удаляется), а
+    /// недостающая зависимость серверного мода докладывается из сборки. Потом —
+    /// новая попытка, не больше `TRIAL_ATTEMPTS`. Удачный запуск оставляет
+    /// сервер работать.
+    pub async fn trial_run(self: &Arc<Self>, id: &str) -> Result<TrialReport> {
+        {
+            let mut inner = self.lock();
+            if !inner.trials.insert(id.to_string()) {
+                return Err(Error::Busy);
+            }
+            inner.trial_cancel.remove(id);
+        }
+        let _guard = TrialGuard { manager: self, id: id.to_string() };
+        let result = self.trial_loop(id).await;
+        match &result {
+            Ok(r) => tracing::info!(
+                "Сервер {id}: пробный запуск, успех {}, попыток {}, убраны {:?}, добавлены {:?}, проблема {:?}",
+                r.ok,
+                r.attempts,
+                r.removed.iter().map(|m| &m.file).collect::<Vec<_>>(),
+                r.added.iter().map(|m| &m.file).collect::<Vec<_>>(),
+                r.problem
+            ),
+            Err(e) => tracing::warn!("Сервер {id}: пробный запуск прерван: {e}"),
+        }
+        result
+    }
+
+    async fn trial_loop(self: &Arc<Self>, id: &str) -> Result<TrialReport> {
+        let store = self.store();
+        let meta = store.load(id)?;
+        let game_dir = store.game_dir(id);
+        let mods_dir = game_dir.join(mods::folder_name(meta.loader).unwrap_or("mods"));
+        // Моды сборки: отсюда докладываются зависимости, которых не хватает серверу.
+        let instance = match meta.launcher_instance.as_deref() {
+            Some(instance_id) => match Self::launcher_root().and_then(|root| launcher::instance_dir(&root, instance_id)) {
+                Ok(dir) => {
+                    let dir = dir.join("mods");
+                    let scan = dir.clone();
+                    let mods = tokio::task::spawn_blocking(move || trialrun::scan_mods(&scan)).await.unwrap_or_default();
+                    Some((dir, mods))
+                }
+                Err(e) => {
+                    tracing::warn!("Сервер {id}: сборка {instance_id} недоступна ({e}), зависимости из неё не доложить");
+                    None
+                }
+            },
+            None => None,
+        };
+
+        let mut report = TrialReport::default();
+        for attempt in 1..=TRIAL_ATTEMPTS {
+            if self.lock().trial_cancel.contains(id) {
+                report.cancelled = true;
+                return Ok(report);
+            }
+            report.attempts = attempt;
+            let what = if attempt == 1 { "Пробный запуск".to_string() } else { format!("Пробный запуск, попытка {attempt}") };
+            self.emit_trial(id, attempt, what);
+            let since = std::time::SystemTime::now();
+            self.start(id).await?;
+
+            let outcome = self.watch_trial(id).await;
+            if outcome == TrialOutcome::Cancelled {
+                report.cancelled = true;
+                return Ok(report);
+            }
+            let started = outcome == TrialOutcome::Ready;
+            let scan = mods_dir.clone();
+            let server_mods = tokio::task::spawn_blocking(move || trialrun::scan_mods(&scan)).await.unwrap_or_default();
+            let texts = self.trial_texts(id, &game_dir, since).await;
+            let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+            let diagnosis = trialrun::diagnose(&refs, &server_mods, started);
+
+            if started && diagnosis.suspects.is_empty() {
+                report.ok = true;
+                self.emit_trial(id, attempt, "Сервер запустился");
+                return Ok(report);
+            }
+            if started {
+                // Запустился, но мод полез в клиентский код: останавливаем и убираем его.
+                if self.stop_server(id, STOP_TIMEOUT).await.is_err() {
+                    let _ = self.kill_server(id);
+                    self.wait_stopped(id).await;
+                }
+            }
+
+            let changes = self
+                .trial_fix(id, &game_dir, &mods_dir, &server_mods, instance.as_ref(), &diagnosis, &mut report)
+                .await?;
+            if changes.is_empty() {
+                let problem = diagnosis.problem.clone().unwrap_or_else(|| {
+                    if outcome == TrialOutcome::Hung { "Сервер завис при запуске".into() } else { "Сервер не запустился".into() }
+                });
+                self.push_line(
+                    id,
+                    ConsoleStream::System,
+                    format!("Пробный запуск: не удалось понять, какой мод мешает серверу. {problem}"),
+                );
+                self.emit_trial(id, attempt, "Не удалось понять, какой мод мешает серверу");
+                report.problem = Some(problem);
+                return Ok(report);
+            }
+            for change in &changes {
+                self.push_line(id, ConsoleStream::System, change.clone());
+            }
+            self.emit_trial(id, attempt, changes.join("\n"));
+        }
+        let problem = format!("Сервер не запустился и за {TRIAL_ATTEMPTS} попыток");
+        self.push_line(id, ConsoleStream::System, format!("Пробный запуск: {problem}."));
+        report.problem = Some(problem);
+        Ok(report)
+    }
+
+    /// Ждёт исхода запуска: «Done» и ещё `TRIAL_SETTLE` без падения, выход
+    /// процесса, зависание (молчит `TRIAL_SILENCE`) или остановка пользователем.
+    async fn watch_trial(&self, id: &str) -> TrialOutcome {
+        let mut ready_at: Option<Instant> = None;
+        let mut seq = self.console_seq(id);
+        let mut quiet_since = Instant::now();
+        loop {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if self.lock().trial_cancel.contains(id) {
+                self.wait_stopped(id).await;
+                return TrialOutcome::Cancelled;
+            }
+            match self.status(id) {
+                ServerStatus::Running => {
+                    if ready_at.get_or_insert_with(Instant::now).elapsed() >= TRIAL_SETTLE {
+                        return TrialOutcome::Ready;
+                    }
+                }
+                ServerStatus::Stopped | ServerStatus::Crashed { .. } => return TrialOutcome::Exited,
+                ServerStatus::Starting | ServerStatus::Stopping | ServerStatus::Installing => {
+                    let now = self.console_seq(id);
+                    if now != seq {
+                        seq = now;
+                        quiet_since = Instant::now();
+                    } else if quiet_since.elapsed() >= TRIAL_SILENCE {
+                        self.push_line(
+                            id,
+                            ConsoleStream::System,
+                            format!("Сервер ничего не пишет {} мин — похоже, завис. Завершаю.", TRIAL_SILENCE.as_secs() / 60),
+                        );
+                        let _ = self.kill_server(id);
+                        self.wait_stopped(id).await;
+                        return TrialOutcome::Hung;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Вывод этого запуска: консоль, `logs/latest.log` и свежий отчёт о падении.
+    async fn trial_texts(&self, id: &str, game_dir: &std::path::Path, since: std::time::SystemTime) -> Vec<String> {
+        let console = self
+            .console(id)
+            .into_iter()
+            .filter(|l| matches!(l.stream, ConsoleStream::Stdout | ConsoleStream::Stderr))
+            .map(|l| l.text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let dir = game_dir.to_path_buf();
+        let files = tokio::task::spawn_blocking(move || {
+            let mut out = Vec::new();
+            out.extend(trialrun::read_since(&dir.join("logs").join("latest.log"), since));
+            out.extend(trialrun::crash_report_since(&dir.join("crash-reports"), since));
+            out
+        })
+        .await
+        .unwrap_or_default();
+        std::iter::once(console).chain(files).collect()
+    }
+
+    /// Что делать после неудачной попытки: доложить зависимости из сборки и
+    /// убрать виноватых. Точные находки — все сразу; догадка по стеку — только
+    /// одна и только если точных нет. Возвращает строки для консоли (пусто —
+    /// исправлять нечего).
+    #[allow(clippy::too_many_arguments)]
+    async fn trial_fix(
+        &self,
+        id: &str,
+        game_dir: &std::path::Path,
+        mods_dir: &std::path::Path,
+        server_mods: &[trialrun::ModFile],
+        instance: Option<&(PathBuf, Vec<trialrun::ModFile>)>,
+        diagnosis: &trialrun::Diagnosis,
+        report: &mut TrialReport,
+    ) -> Result<Vec<String>> {
+        let title_of = |file: &str| {
+            server_mods.iter().find(|m| m.file == file).map_or_else(|| file.to_string(), |m| m.title.clone())
+        };
+        let present = trialrun::all_ids(server_mods);
+        let mut changes = Vec::new();
+        let mut remove: Vec<trialrun::Suspect> = diagnosis.suspects.iter().filter(|s| s.sure).cloned().collect();
+
+        // Одна зависимость бывает нужна нескольким модам: докладывается один раз.
+        let mut added_now: Vec<&str> = Vec::new();
+        for missing in &diagnosis.missing {
+            let source = instance.and_then(|(dir, mods)| {
+                mods.iter()
+                    .find(|m| m.mod_ids.iter().any(|x| x.eq_ignore_ascii_case(&missing.dependency)))
+                    .map(|m| (dir, m))
+            });
+            if source.is_some_and(|(_, m)| added_now.contains(&m.file.as_str()))
+                || present.contains(&missing.dependency.to_ascii_lowercase())
+            {
+                continue;
+            }
+            // Уже добавляли раньше, а его снова нет (убран как виноватый) — второй раз не кладём.
+            let source = source.filter(|(_, m)| !report.removed.iter().chain(&report.added).any(|r| r.file == m.file));
+            match source {
+                Some((dir, m)) => {
+                    added_now.push(&m.file);
+                    tokio::fs::copy(dir.join(&m.file), mods_dir.join(&m.file)).await?;
+                    let reason = TrialReason::NeededBy { title: title_of(&missing.required_by) };
+                    changes.push(format!("Добавлен мод «{}» из сборки: {}", m.title, reason.describe()));
+                    report.added.push(TrialMod { file: m.file.clone(), title: m.title.clone(), reason, sure: true });
+                }
+                None => remove.push(trialrun::Suspect {
+                    file: missing.required_by.clone(),
+                    reason: TrialReason::MissingDependency { dependency: missing.dependency.clone() },
+                    sure: true,
+                }),
+            }
+        }
+        if remove.is_empty() && changes.is_empty() {
+            remove.extend(diagnosis.suspects.iter().find(|s| !s.sure).cloned());
+        }
+
+        let mut removed_files = Vec::new();
+        for suspect in remove {
+            if removed_files.contains(&suspect.file) || !mods_dir.join(&suspect.file).is_file() {
+                continue;
+            }
+            trialrun::disable(game_dir, mods_dir, &suspect.file).await?;
+            let title = title_of(&suspect.file);
+            let guess = if suspect.sure { "" } else { " Это догадка: если мод нужен, верните его и проверьте." };
+            changes.push(format!(
+                "Убран мод «{title}» (в папку {}): {}.{guess}",
+                trialrun::DISABLED_DIR,
+                suspect.reason.describe()
+            ));
+            removed_files.push(suspect.file.clone());
+            report.removed.push(TrialMod { file: suspect.file, title, reason: suspect.reason, sure: suspect.sure });
+        }
+
+        // Убран мод, который ставил сам Hearth: защита ников или скины больше не работают.
+        if !removed_files.is_empty() {
+            let store = self.store();
+            let mut meta = store.load(id)?;
+            let mut dirty = false;
+            if meta.auth_plugin.as_ref().is_some_and(|f| removed_files.contains(f)) {
+                meta.auth_plugin = None;
+                meta.nick_protection = false;
+                dirty = true;
+                changes.push("Защита ников выключена: её мод мешал серверу запуститься".into());
+            }
+            if meta.skin_plugin.as_ref().is_some_and(|f| removed_files.contains(f)) {
+                meta.skin_plugin = None;
+                meta.ely_skins = false;
+                dirty = true;
+                changes.push("Скины Ely.by выключены: их мод мешал серверу запуститься".into());
+            }
+            if dirty {
+                store.save(&meta).await?;
+            }
+        }
+        Ok(changes)
+    }
+
     // ---- игроки и статистика ----
 
     /// Команда через служебный канал (RCON). Соединение открывается при первой
@@ -2134,8 +2467,21 @@ impl ServerManager {
         Ok(reply)
     }
 
+    /// Остановку попросил пользователь: идущий пробный запуск больше не пробует.
+    fn cancel_trial(&self, id: &str) {
+        let mut inner = self.lock();
+        if inner.trials.contains(id) {
+            inner.trial_cancel.insert(id.to_string());
+        }
+    }
+
     /// Отправляет `stop` и ждёт, пока сервер сохранит мир и завершится.
     pub async fn stop(&self, id: &str, timeout: Duration) -> Result<()> {
+        self.cancel_trial(id);
+        self.stop_server(id, timeout).await
+    }
+
+    async fn stop_server(&self, id: &str, timeout: Duration) -> Result<()> {
         let running = self.running(id).ok_or(Error::NotRunning)?;
         if !running.stop_requested.swap(true, Ordering::SeqCst) {
             self.set_status(id, ServerStatus::Stopping);
@@ -2150,6 +2496,11 @@ impl ServerManager {
     /// Принудительное завершение. Интерфейс вызывает его только после
     /// предупреждения о том, что несохранённый прогресс может пропасть.
     pub fn kill(&self, id: &str) -> Result<()> {
+        self.cancel_trial(id);
+        self.kill_server(id)
+    }
+
+    fn kill_server(&self, id: &str) -> Result<()> {
         let running = self.running(id).ok_or(Error::NotRunning)?;
         running.stop_requested.store(true, Ordering::SeqCst);
         self.push_line(id, ConsoleStream::System, "Принудительное завершение сервера".into());
