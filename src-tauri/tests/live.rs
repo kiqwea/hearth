@@ -1147,3 +1147,136 @@ async fn trial_run_bmc6() {
     assert!(report.removed.iter().any(|m| m.file.starts_with("ScalableLux")), "ScalableLux не убран");
     assert!(game.join("mods-disabled/ScalableLux-0.2.0+neoforge.cd0897f-all.jar").is_file());
 }
+
+/// Весь путь мастера «Из сборки Hearth Launcher» на настоящей сборке: раскладка модов,
+/// создание сервера, установка загрузчика той же версии, пробный запуск.
+/// Сборки лаунчера только читаются; Java берётся из данных Hearth.
+/// `all_mods` — на сервер все моды сборки, и клиентские; `without` — начала имён файлов, которые не класть
+/// (их должен доложить пробный запуск).
+async fn run_from_launcher(
+    instance_id: &str,
+    memory_mb: u32,
+    all_mods: bool,
+    without: &[&str],
+) -> hearth_lib::trialrun::TrialReport {
+    let local = std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap());
+    let shared = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("hearth-live");
+    let paths = Paths::new(shared.join("config"), local.join("Hearth"));
+    let http = Http::new(shared.join("cache")).unwrap();
+    let servers = tempfile::tempdir().unwrap();
+    let sink = Arc::new(PrintSink::default());
+    let manager = test_manager(&paths, &http, servers.path(), sink.clone());
+
+    let instance = manager
+        .launcher_instances()
+        .into_iter()
+        .find(|i| i.id == instance_id)
+        .unwrap_or_else(|| panic!("нет сборки {instance_id}"));
+    println!("== сборка: {instance:?}");
+
+    let started = Instant::now();
+    let sort = manager.sort_instance_mods(instance_id).await.unwrap();
+    let server_mods: Vec<String> = sort
+        .mods
+        .iter()
+        .filter(|m| all_mods || m.place.on_server())
+        .filter(|m| !without.iter().any(|w| m.file.starts_with(w)))
+        .map(|m| m.file.clone())
+        .collect();
+    println!(
+        "== раскладка за {:?}: модов {}, на сервер {}, не уверен {}, Modrinth {}",
+        started.elapsed(),
+        sort.mods.len(),
+        server_mods.len(),
+        sort.mods.iter().filter(|m| !m.sure).count(),
+        sort.online
+    );
+
+    let meta = manager
+        .create_from_instance(hearth_lib::fromlauncher::CreateFromInstanceRequest {
+            instance_id: instance_id.into(),
+            server_mods: server_mods.clone(),
+            name: format!("{} проверка", instance.name),
+            memory_mb,
+            port: Some(free_port()),
+            game_mode: GameMode::Survival,
+            difficulty: Difficulty::Normal,
+            max_players: 4,
+            seed: Some("hearth".into()),
+            eula_accepted: true,
+            pirate_mode: false,
+            nick_protection: false,
+            ely_skins: false,
+        })
+        .await
+        .unwrap();
+    let game = manager.store().game_dir(&meta.id);
+    let copied = std::fs::read_dir(game.join("mods")).unwrap().count();
+    assert_eq!(copied, server_mods.len(), "скопированы не все моды");
+
+    let started = Instant::now();
+    let meta = manager.install(&meta.id).await.unwrap();
+    println!(
+        "== установка за {:?}: загрузчик {:?} (в сборке {:?}), Java {:?}",
+        started.elapsed(),
+        meta.loader_version,
+        instance.loader_version,
+        meta.java_major
+    );
+    if instance.loader_version.is_some() {
+        assert_eq!(
+            meta.loader_version, instance.loader_version,
+            "версия загрузчика не та, что в сборке"
+        );
+    }
+
+    let started = Instant::now();
+    let report = manager.trial_run(&meta.id).await.unwrap();
+    println!("== пробный запуск за {:?}: {report:#?}", started.elapsed());
+    let trial: Vec<String> = sink
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|e| match e {
+            Event::Trial(t) => Some(format!("{}/{}: {}", t.attempt, t.max_attempts, t.message)),
+            _ => None,
+        })
+        .collect();
+    println!("== события: {trial:#?}");
+    if manager.status(&meta.id) == ServerStatus::Running {
+        manager.stop(&meta.id, STOP_TIMEOUT).await.unwrap();
+    }
+    assert!(report.ok, "сервер не запустился: {:?}", report.problem);
+    report
+}
+
+/// `cargo test --test live from_launcher_fabric -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn from_launcher_fabric() {
+    run_from_launcher("test-1.21.4-fabric", 2048, false, &[]).await;
+}
+
+/// Fabric: все моды сборки на сервер (клиентские Fabric сам пропускает), кроме библиотеки Collective,
+/// которая нужна Stack Refill: пробный запуск должен доложить её из сборки.
+/// `cargo test --test live from_launcher_fabric_all -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn from_launcher_fabric_all() {
+    let report = run_from_launcher("test-1.21.4-fabric", 2048, true, &["collective-"]).await;
+    assert!(
+        report
+            .added
+            .iter()
+            .any(|m| m.file.starts_with("collective-")),
+        "Collective не доложен"
+    );
+}
+
+/// `cargo test --test live from_launcher_bmc6 -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn from_launcher_bmc6() {
+    run_from_launcher("bmc6", 6144, false, &[]).await;
+}
