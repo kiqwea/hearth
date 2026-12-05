@@ -607,7 +607,7 @@ mod tests {
     /// openpartiesandclaims — обычный шум, его трогать нельзя.
     #[test]
     fn scalablelux_found_after_successful_start() {
-        let log = include_str!("../testdata/trial/neoforge-scalablelux-console.log");
+        let log = include_str!("../testdata/trial/neoforge-scalablelux-console.txt");
         let d = diagnose(&[log], &sample_mods(), true);
         assert_eq!(
             d.suspects,
