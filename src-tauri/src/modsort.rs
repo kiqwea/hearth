@@ -613,4 +613,49 @@ mod tests {
         // Для сервера важна только граница «ставить / не ставить».
         assert!(wrong_server.len() <= 12, "слишком много ошибок: {}", wrong_server.len());
     }
+
+    /// Сверка с настоящим рабочим сервером BMC6 в Hearth: что раскладка поставила бы
+    /// на сервер против того, что лежит в его `mods` (по sha1, имена могут отличаться).
+    /// `cargo test --lib bmc6_server -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn bmc6_server() {
+        let root = crate::launcher::default_root().unwrap();
+        let dir = crate::launcher::instance_dir(&root, "bmc6").unwrap();
+        let servers = dirs::data_local_dir().unwrap().join("Hearth").join("servers");
+        let server_mods = std::fs::read_dir(&servers)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path().join("server").join("mods"))
+            .find(|p| p.to_string_lossy().contains("bmc6") && p.is_dir())
+            .expect("сервер bmc6 в Hearth");
+        let on_server: HashMap<String, String> =
+            crate::mods::scan(&server_mods).unwrap().into_iter().map(|(file, sha1, _)| (sha1, file)).collect();
+        let instance: HashMap<String, String> =
+            crate::mods::scan(&dir.join("mods")).unwrap().into_iter().map(|(file, sha1, _)| (file, sha1)).collect();
+
+        let cache = tempfile::tempdir().unwrap();
+        let http = Http::new(cache.path().to_path_buf()).unwrap();
+        let sorted = sort(&http, &dir.join("mods"), &crate::launcher::mod_index(&dir)).await.unwrap();
+        let mut ok = 0;
+        let mut missing = Vec::new();
+        let mut extra = Vec::new();
+        for m in &sorted.mods {
+            let present = on_server.contains_key(&instance[&m.file]);
+            match (m.place.on_server(), present) {
+                (true, true) | (false, false) => ok += 1,
+                (false, true) => missing.push(format!("{:?} sure={} {:?}  {}", m.place, m.sure, m.reason, m.file)),
+                (true, false) => extra.push(format!("{:?} sure={} {:?}  {}", m.place, m.sure, m.reason, m.file)),
+            }
+        }
+        let from_instance: std::collections::HashSet<&String> = instance.values().collect();
+        let only_server: Vec<&String> = on_server.iter().filter(|(h, _)| !from_instance.contains(h)).map(|(_, f)| f).collect();
+        println!("модов в сборке {}, на сервере {}, совпало решений {ok}", sorted.mods.len(), on_server.len());
+        println!("\nНа сервере есть, а Hearth оставил бы у игрока ({}):", missing.len());
+        missing.iter().for_each(|m| println!("  {m}"));
+        println!("\nHearth поставил бы на сервер, а там нет ({}):", extra.len());
+        extra.iter().for_each(|m| println!("  {m}"));
+        println!("\nНа сервере, но не из сборки (другая версия файла или не из сборки) ({}):", only_server.len());
+        only_server.iter().for_each(|f| println!("  {f}"));
+    }
 }
