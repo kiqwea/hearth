@@ -68,13 +68,24 @@ fn meta_url(segments: &[&str]) -> Result<String> {
     Ok(url.into())
 }
 
-pub async fn resolve(http: &Http, game: &str) -> Result<ServerArtifact> {
+/// Нужная версия загрузчика, если она есть в списке, иначе обычный выбор `pick`.
+pub fn pick_pinned<'a>(entries: impl IntoIterator<Item = &'a VersionEntry> + Clone, pinned: Option<&str>) -> Option<&'a str> {
+    if let Some(want) = pinned {
+        if let Some(e) = entries.clone().into_iter().find(|e| e.version == want) {
+            return Some(e.version.as_str());
+        }
+        tracing::warn!("Fabric Loader {want} не найден, ставлю подходящую версию");
+    }
+    pick(entries)
+}
+
+pub async fn resolve(http: &Http, game: &str, pinned: Option<&str>) -> Result<ServerArtifact> {
     let loaders_url = meta_url(&["versions", "loader", game])?;
     let cache = format!("fabric-loaders-{}.json", sanitize(game));
     let loaders: Vec<LoaderForGame> = http
         .get_json_cached(SERVICE, &loaders_url, &cache, Some(TTL))
         .await?;
-    let loader = pick(loaders.iter().map(|l| &l.loader))
+    let loader = pick_pinned(loaders.iter().map(|l| &l.loader), pinned)
         .ok_or_else(|| Error::VersionNotFound {
             loader: "Fabric".into(),
             version: game.into(),
@@ -132,6 +143,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(pick(loaders.iter().map(|l| &l.loader)), Some("0.20.1"));
+    }
+
+    #[test]
+    fn pinned_loader_if_available() {
+        let v = [
+            VersionEntry { version: "0.20.2".into(), stable: true },
+            VersionEntry { version: "0.20.1".into(), stable: true },
+        ];
+        assert_eq!(pick_pinned(v.iter(), Some("0.20.1")), Some("0.20.1"));
+        assert_eq!(pick_pinned(v.iter(), Some("0.9.9")), Some("0.20.2"), "нет такой — последняя стабильная");
+        assert_eq!(pick_pinned(v.iter(), None), Some("0.20.2"));
     }
 
     #[test]

@@ -38,6 +38,9 @@ use uuid::Uuid;
 use crate::backups::{self, BackupInfo, BackupKind, SavedWorld, WorldSource};
 use crate::direct::{DirectInfo, DirectManager, DirectState};
 use crate::friendpack::{self, PackFormat, PackOptions, PackSummary};
+use crate::fromlauncher::{self, CreateFromInstanceRequest};
+use crate::launcher::{self, LauncherInstance};
+use crate::modsort::{self, ModSort};
 use crate::mods::{self, ModList, ModSearch};
 use crate::pirate;
 use crate::skins;
@@ -460,6 +463,39 @@ impl ServerManager {
         self.store().create(req).await
     }
 
+    // ---- сервер из сборки Hearth Launcher ----
+
+    fn launcher_root() -> Result<std::path::PathBuf> {
+        launcher::default_root().ok_or_else(|| Error::other("Не удалось найти папку Hearth Launcher"))
+    }
+
+    /// Сборки Hearth Launcher на этом компьютере. Нет лаунчера — пусто.
+    pub fn launcher_instances(&self) -> Vec<LauncherInstance> {
+        launcher::default_root().map(|root| launcher::instances(&root)).unwrap_or_default()
+    }
+
+    /// Какие моды сборки ставить на сервер, а какие оставить игрокам.
+    pub async fn sort_instance_mods(&self, instance_id: &str) -> Result<ModSort> {
+        let dir = launcher::instance_dir(&Self::launcher_root()?, instance_id)?;
+        let index = launcher::mod_index(&dir);
+        modsort::sort(&self.http, &dir.join("mods"), &index).await
+    }
+
+    /// Создаёт сервер из сборки: версия игры и загрузчик как в сборке,
+    /// выбранные моды и настройки модов скопированы. Установка — как обычно.
+    pub async fn create_from_instance(&self, req: CreateFromInstanceRequest) -> Result<ServerMeta> {
+        let instance = req.instance_id.clone();
+        let (meta, report) = fromlauncher::create(&self.store(), &Self::launcher_root()?, req).await?;
+        tracing::info!(
+            "Сервер {} из сборки {instance}: модов {}, файлов настроек {}, {} МБ",
+            meta.id,
+            report.mods,
+            report.settings_files,
+            report.bytes / (1024 * 1024)
+        );
+        Ok(meta)
+    }
+
     pub async fn update(&self, id: &str, patch: ServerPatch) -> Result<ServerMeta> {
         let store = self.store();
         let mut meta = store.load(id)?;
@@ -805,6 +841,8 @@ impl ServerManager {
         // Новое ядро. При ошибке возвращаем прежние метаданные: старый jar на месте.
         let mut next = old.clone();
         next.game_version = target.clone();
+        // Обновление — это новый загрузчик: версия из сборки лаунчера больше не держит.
+        next.pinned_loader_version = None;
         store.save(&next).await?;
         let old_jar = old.jar.clone();
         let mut meta = match self.install_locked(id).await {
@@ -1490,7 +1528,16 @@ impl ServerManager {
             id,
             InstallProgress::step(InstallStage::Resolving, format!("Получаю данные о {title}")),
         );
-        let artifact = providers::resolve(&self.http, meta.loader, &meta.game_version).await?;
+        let pinned = meta.pinned_loader_version.clone();
+        let artifact = providers::resolve_pinned(&self.http, meta.loader, &meta.game_version, pinned.as_deref()).await?;
+        if let Some(want) = pinned.filter(|want| artifact.loader_version.as_ref() != Some(want)) {
+            let got = artifact.loader_version.as_deref().unwrap_or("последней версии");
+            self.push_line(
+                id,
+                ConsoleStream::System,
+                format!("{} {want}, как в сборке, не найден — ставлю {got}.", meta.loader.display_name()),
+            );
+        }
 
         let java_msg = format!("Подготавливаю Java {}", artifact.java_major);
         self.emit_install(id, InstallProgress::step(InstallStage::Java, java_msg.clone()));

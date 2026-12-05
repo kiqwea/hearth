@@ -85,9 +85,25 @@ fn parse_maven_versions(xml: &str) -> Vec<String> {
         .collect()
 }
 
-async fn neoforge_versions(http: &Http) -> Result<BTreeMap<String, (String, bool)>> {
+async fn neoforge_all(http: &Http) -> Result<Vec<String>> {
     let xml = http.get_text("NeoForge", &format!("{NEO_MAVEN}/maven-metadata.xml")).await?;
-    Ok(neoforge_index(&parse_maven_versions(&xml)))
+    Ok(parse_maven_versions(&xml))
+}
+
+async fn neoforge_versions(http: &Http) -> Result<BTreeMap<String, (String, bool)>> {
+    Ok(neoforge_index(&neoforge_all(http).await?))
+}
+
+/// Точная версия NeoForge, если она есть в maven и подходит к версии игры.
+pub fn neoforge_pinned(all: &[String], game: &str, want: &str) -> Option<String> {
+    let fits = neoforge_game_version(want).is_some_and(|(g, _)| g == game);
+    (fits && all.iter().any(|v| v == want)).then(|| want.to_string())
+}
+
+/// Точная сборка Forge (`47.4.28`), если `<игра>-<сборка>` есть в maven.
+pub fn forge_pinned(all: &[String], game: &str, want: &str) -> Option<String> {
+    let full = format!("{game}-{want}");
+    all.contains(&full).then(|| want.to_string())
 }
 
 #[derive(Deserialize, Debug)]
@@ -161,22 +177,54 @@ fn artifact(installer_url: String, checksum: Option<Checksum>, args_file: String
     }
 }
 
-pub async fn resolve_neoforge(http: &Http, game: &str) -> Result<ServerArtifact> {
-    let (version, _) = neoforge_versions(http)
-        .await?
-        .remove(game)
-        .ok_or_else(|| Error::VersionNotFound { loader: "NeoForge".into(), version: game.into() })?;
+pub async fn resolve_neoforge(http: &Http, game: &str, pinned: Option<&str>) -> Result<ServerArtifact> {
+    let all = neoforge_all(http).await?;
+    let exact = pinned.and_then(|want| {
+        let found = neoforge_pinned(&all, game, want);
+        if found.is_none() {
+            tracing::warn!("NeoForge {want} для {game} не найден, ставлю последний");
+        }
+        found
+    });
+    let version = match exact {
+        Some(v) => v,
+        None => {
+            neoforge_index(&all)
+                .remove(game)
+                .ok_or_else(|| Error::VersionNotFound { loader: "NeoForge".into(), version: game.into() })?
+                .0
+        }
+    };
     let url = format!("{NEO_MAVEN}/{version}/neoforge-{version}-installer.jar");
     let checksum = maven_sha1(http, "NeoForge", &url).await;
     let args = format!("libraries/net/neoforged/neoforge/{version}/{}", args_file_name());
     Ok(artifact(url, checksum, args, game, version))
 }
 
-pub async fn resolve_forge(http: &Http, game: &str) -> Result<ServerArtifact> {
-    let build = forge_versions(http)
-        .await?
-        .remove(game)
-        .ok_or_else(|| Error::VersionNotFound { loader: "Forge".into(), version: game.into() })?;
+pub async fn resolve_forge(http: &Http, game: &str, pinned: Option<&str>) -> Result<ServerArtifact> {
+    let exact = match pinned {
+        Some(want) => match http.get_text("Forge", &format!("{FORGE_MAVEN}/maven-metadata.xml")).await {
+            Ok(xml) => {
+                let found = forge_pinned(&parse_maven_versions(&xml), game, want);
+                if found.is_none() {
+                    tracing::warn!("Forge {want} для {game} не найден, ставлю рекомендованный");
+                }
+                found
+            }
+            Err(e) => {
+                tracing::warn!("Не удалось проверить Forge {want} в maven ({e}), ставлю рекомендованный");
+                None
+            }
+        },
+        None => None,
+    };
+    let build = match exact {
+        Some(b) => b,
+        None => forge_versions(http)
+            .await?
+            .remove(game)
+            .ok_or_else(|| Error::VersionNotFound { loader: "Forge".into(), version: game.into() })?,
+    };
     let full = format!("{game}-{build}");
     let url = format!("{FORGE_MAVEN}/{full}/forge-{full}-installer.jar");
     let checksum = maven_sha1(http, "Forge", &url).await;
@@ -209,6 +257,17 @@ mod tests {
         assert_eq!(index["26.3"], ("26.3.0.115".to_string(), true));
         let xml = "<metadata><versioning><versions><version>26.3.0.1</version>\n<version>21.1.5</version></versions></versioning></metadata>";
         assert_eq!(parse_maven_versions(xml), ["26.3.0.1", "21.1.5"]);
+    }
+
+    #[test]
+    fn pinned_versions_must_exist_and_fit_game() {
+        let neo: Vec<String> = ["26.1.2.128", "26.1.2.130", "21.1.77"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(neoforge_pinned(&neo, "26.1.2", "26.1.2.130").as_deref(), Some("26.1.2.130"));
+        assert_eq!(neoforge_pinned(&neo, "26.1.2", "26.1.2.999"), None, "нет в maven");
+        assert_eq!(neoforge_pinned(&neo, "26.3", "26.1.2.130"), None, "другая версия игры");
+        let forge: Vec<String> = ["1.20.1-47.4.28", "1.20.1-47.4.0", "26.3-66.1.8"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(forge_pinned(&forge, "1.20.1", "47.4.28").as_deref(), Some("47.4.28"));
+        assert_eq!(forge_pinned(&forge, "26.3", "47.4.28"), None);
     }
 
     #[test]

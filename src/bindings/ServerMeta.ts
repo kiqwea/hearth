@@ -62,4 +62,13 @@ autoStopMinutes: number,
 /**
  * Запускать этот сервер, когда запускается Hearth (удобно вместе с автозапуском Hearth).
  */
-startWithApp: boolean, };
+startWithApp: boolean, 
+/**
+ * Ставить загрузчик именно этой версии (сервер из сборки лаунчера: как у
+ * игроков). `null` — последняя. Сбрасывается, когда сервер обновляют.
+ */
+pinnedLoaderVersion: string | null, 
+/**
+ * Id сборки Hearth Launcher, из которой сделан сервер. `null` — обычный сервер.
+ */
+launcherInstance: string | null, };

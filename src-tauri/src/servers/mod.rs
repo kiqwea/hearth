@@ -138,6 +138,13 @@ pub struct ServerMeta {
     /// Запускать этот сервер, когда запускается Hearth (удобно вместе с автозапуском Hearth).
     #[serde(default)]
     pub start_with_app: bool,
+    /// Ставить загрузчик именно этой версии (сервер из сборки лаунчера: как у
+    /// игроков). `null` — последняя. Сбрасывается, когда сервер обновляют.
+    #[serde(default)]
+    pub pinned_loader_version: Option<String>,
+    /// Id сборки Hearth Launcher, из которой сделан сервер. `null` — обычный сервер.
+    #[serde(default)]
+    pub launcher_instance: Option<String>,
 }
 
 /// Автобэкап: пока сервер работает и на нём кто-то играл, раз в `every_minutes`
@@ -425,6 +432,8 @@ impl ServerStore {
             auto_backup: AutoBackup::default(),
             auto_stop_minutes: 0,
             start_with_app: false,
+            pinned_loader_version: None,
+            launcher_instance: None,
         };
 
         let game_dir = self.game_dir(&id);

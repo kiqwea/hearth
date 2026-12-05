@@ -68,6 +68,8 @@ function meta(partial: Partial<ServerMeta> & Pick<ServerMeta, "id" | "name" | "l
     autoBackup: { enabled: true, everyMinutes: 60, keep: 10 },
     autoStopMinutes: 0,
     startWithApp: false,
+    pinnedLoaderVersion: null,
+    launcherInstance: null,
     ...partial,
   };
 }

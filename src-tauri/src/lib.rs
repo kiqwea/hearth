@@ -8,6 +8,7 @@ pub mod direct;
 pub mod error;
 pub mod events;
 pub mod friendpack;
+pub mod fromlauncher;
 pub mod fsx;
 pub mod jarmeta;
 pub mod java;

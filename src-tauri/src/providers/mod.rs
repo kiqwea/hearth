@@ -128,13 +128,22 @@ pub fn newer_stable(list: &[GameVersion], current: &str) -> Vec<String> {
 }
 
 pub async fn resolve(http: &Http, loader: Loader, game_version: &str) -> Result<ServerArtifact> {
+    resolve_pinned(http, loader, game_version, None).await
+}
+
+/// Как `resolve`, но Fabric, NeoForge и Forge ставятся точной версии `pinned`
+/// (сервер из сборки лаунчера: тот же загрузчик, что у игроков). Если такой
+/// версии нет под эту версию игры, берётся обычная (последняя) — какая
+/// получилась, видно по `loader_version`.
+pub async fn resolve_pinned(http: &Http, loader: Loader, game_version: &str, pinned: Option<&str>) -> Result<ServerArtifact> {
+    let pinned = pinned.map(str::trim).filter(|v| !v.is_empty());
     match loader {
         Loader::Vanilla => vanilla::resolve(http, game_version).await,
         Loader::Paper => paper::resolve(http, game_version).await,
         Loader::Purpur => purpur::resolve(http, game_version).await,
-        Loader::Fabric => fabric::resolve(http, game_version).await,
-        Loader::NeoForge => forge::resolve_neoforge(http, game_version).await,
-        Loader::Forge => forge::resolve_forge(http, game_version).await,
+        Loader::Fabric => fabric::resolve(http, game_version, pinned).await,
+        Loader::NeoForge => forge::resolve_neoforge(http, game_version, pinned).await,
+        Loader::Forge => forge::resolve_forge(http, game_version, pinned).await,
     }
 }
 

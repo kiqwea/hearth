@@ -30,7 +30,25 @@
   - Чего не делать: не разбирать классы ради `@Mod(dist=CLIENT)` (дорого, выигрыш один мод); правило «только
     клиентские mixin» слабое (у библиотеки Framework так же) — оно и `IGNORE_ALL_VERSION` дают `sure=false`,
     а подтяжка зависимостей возвращает библиотеки на сервер.
-- [ ] Этап 2: ядро: создание сервера из сборки: точная версия загрузчика, копирование модов и настроек (Sonnet 5.5, high)
+- [x] Этап 2: ядро: создание сервера из сборки: точная версия загрузчика, копирование модов и настроек (Sonnet 5.5, high)
+  - `providers::resolve_pinned(http, loader, game, Option<&str>)` (`resolve` = без версии): Fabric — версия из
+    списка meta, NeoForge — из maven-metadata (и номер должен подходить к версии игры), Forge — `<игра>-<сборка>`
+    из maven-metadata Forge. Нет такой версии — последняя/рекомендованная, в консоль сервера строка «… не найден —
+    ставлю …».
+  - `ServerMeta`: `pinned_loader_version` (ставить эту версию; `do_install` берёт её; при обновлении сервера
+    сбрасывается) и `launcher_instance` (id сборки — пригодится этапу 5: клиентские моды для сборки друзей).
+  - `fromlauncher.rs`: `CreateFromInstanceRequest` (`instanceId`, `serverMods` — имена файлов из `mods` сборки, и
+    поля мастера как в `CreateServerRequest`, без `loader`/`gameVersion`), `create(store, launcher_root, req) ->
+    (ServerMeta, CopyReport)`. Копируются выбранные моды (имя проверяется: только `.jar` без путей, файл должен быть
+    в сборке) и папки `config`, `defaultconfigs`, `kubejs`, `scripts`, `global_packs`, `openloader`, `paxi` целиком.
+    Ошибка — сервер удаляется. Сервер создаётся не установленным: установка идёт обычным `install` мастера.
+  - Команды: `list_launcher_instances`, `sort_launcher_mods(instanceId)`, `create_server_from_instance(request)`
+    (обёртки в `manager`). В `api.ts` их ещё нет — это этап 4.
+  - Живая проверка (`cargo test --lib live_launcher_instances -- --ignored --nocapture`): точные NeoForge
+    26.1.2.130, Fabric 0.20.1, Forge 47.4.0 находятся; BMC6 — 195 модов на сервер, 665 файлов настроек, 353 МБ,
+    ~2 с (первый раз дольше: антивирус); test-1.21.4-fabric — 6 модов.
+  - Для этапа 4: если в сборке уже есть SkinRestorer, галочку «скины Ely.by» лучше не предлагать (Hearth поставит
+    второй мод).
 - [ ] Этап 3: ядро: пробный запуск с поиском виноватого мода в логе и повтором (Opus 5.5, high)
 - [ ] Этап 4: интерфейс мастера: выбор сборки, экран раскладки с ручной правкой, ход установки и итог (Sonnet 5.5, medium)
 - [ ] Этап 5: сборка для друзей: моды не с Modrinth тоже попадают (zip и overrides в .mrpack) (Sonnet 5.5, medium)

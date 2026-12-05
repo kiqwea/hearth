@@ -8,6 +8,9 @@ use tauri::State;
 use super::AppState;
 use crate::backups::{BackupInfo, BackupKind, SavedWorld};
 use crate::friendpack::{PackFormat, PackOptions, PackSummary};
+use crate::fromlauncher::CreateFromInstanceRequest;
+use crate::launcher::LauncherInstance;
+use crate::modsort::ModSort;
 use crate::mods::{self, ModList, ModSearch};
 use crate::presets::{PregenStatus, PresetResult};
 use crate::upgrade::{UpdateInfo, UpdatePlan, UpdateResult};
@@ -33,6 +36,9 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         list_servers,
         get_server,
         create_server,
+        list_launcher_instances,
+        sort_launcher_mods,
+        create_server_from_instance,
         update_server,
         delete_server,
         install_server,
@@ -327,6 +333,21 @@ fn get_server(state: State<'_, AppState>, id: String) -> Result<ServerSummary> {
 #[tauri::command]
 async fn create_server(state: State<'_, AppState>, request: CreateServerRequest) -> Result<ServerMeta> {
     state.manager.create(request).await
+}
+
+#[tauri::command]
+fn list_launcher_instances(state: State<'_, AppState>) -> Vec<LauncherInstance> {
+    state.manager.launcher_instances()
+}
+
+#[tauri::command]
+async fn sort_launcher_mods(state: State<'_, AppState>, instance_id: String) -> Result<ModSort> {
+    state.manager.sort_instance_mods(&instance_id).await
+}
+
+#[tauri::command]
+async fn create_server_from_instance(state: State<'_, AppState>, request: CreateFromInstanceRequest) -> Result<ServerMeta> {
+    state.manager.create_from_instance(request).await
 }
 
 #[tauri::command]
