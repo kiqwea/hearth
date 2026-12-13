@@ -26,6 +26,7 @@ export function SettingsTab({ server }: { server: ServerSummary }) {
   const [original, setOriginal] = useState<Record<string, string> | null>(null);
   const [draft, setDraft] = useState<Record<string, string>>({});
   const [name, setName] = useState(meta.name);
+  useEffect(() => setName(meta.name), [meta.name]);
   const [memoryMb, setMemoryMb] = useState(meta.memoryMb);
   const [autoStop, setAutoStop] = useState(meta.autoStopMinutes);
   const [startWithApp, setStartWithApp] = useState(meta.startWithApp);

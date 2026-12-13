@@ -15,6 +15,8 @@ use crate::providers::Loader;
 pub use properties::Properties;
 
 const META_FILE: &str = "server.json";
+/// Порядок серверов в списке слева: id по порядку. Лежит в папке серверов.
+const ORDER_FILE: &str = "order.json";
 const GAME_DIR: &str = "server";
 const SCHEMA: u32 = 1;
 pub const DEFAULT_PORT: u16 = 25565;
@@ -355,8 +357,33 @@ impl ServerStore {
                 }
             })
             .collect();
-        list.sort_by_key(|m| m.created_at);
+        // Сначала в порядке, который выбрал пользователь; новые (ещё не в списке) — в конце по дате создания.
+        let order = self.order();
+        let position = |id: &str| order.iter().position(|o| o == id).unwrap_or(usize::MAX);
+        list.sort_by(|a, b| position(&a.id).cmp(&position(&b.id)).then(a.created_at.cmp(&b.created_at)));
         list
+    }
+
+    fn order(&self) -> Vec<String> {
+        std::fs::read_to_string(self.root.join(ORDER_FILE))
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    /// Запоминает порядок серверов в списке. Неизвестные id отбрасываются.
+    pub async fn set_order(&self, ids: &[String]) -> Result<()> {
+        let mut order: Vec<String> = Vec::new();
+        for id in ids {
+            validate_id(id)?;
+            if self.meta_path(id).is_file() && !order.contains(id) {
+                order.push(id.clone());
+            }
+        }
+        tokio::fs::create_dir_all(&self.root).await?;
+        let data = serde_json::to_vec_pretty(&order).expect("order serializes");
+        fsx::write_atomic(&self.root.join(ORDER_FILE), &data).await?;
+        Ok(())
     }
 
     pub fn load(&self, id: &str) -> Result<ServerMeta> {
@@ -548,6 +575,25 @@ mod tests {
 
         store.delete(&meta.id).await.unwrap();
         assert!(store.list().is_empty());
+    }
+
+    #[tokio::test]
+    async fn list_follows_chosen_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ServerStore::new(dir.path().to_path_buf());
+        let a = store.create(request("А")).await.unwrap();
+        let b = store.create(CreateServerRequest { port: Some(25570), ..request("Б") }).await.unwrap();
+        let c = store.create(CreateServerRequest { port: Some(25571), ..request("В") }).await.unwrap();
+        let ids = |list: Vec<ServerMeta>| list.into_iter().map(|m| m.id).collect::<Vec<_>>();
+        assert_eq!(ids(store.list()), [a.id.clone(), b.id.clone(), c.id.clone()]);
+
+        // Чужие и повторные id отбрасываются, не упомянутый сервер идёт в конец.
+        store.set_order(&[c.id.clone(), "ghost".into(), a.id.clone(), c.id.clone()]).await.unwrap();
+        assert_eq!(ids(store.list()), [c.id.clone(), a.id.clone(), b.id.clone()]);
+        assert!(store.set_order(&["../evil".into()]).await.is_err());
+
+        store.delete(&c.id).await.unwrap();
+        assert_eq!(ids(store.list()), [a.id, b.id]);
     }
 
     #[tokio::test]

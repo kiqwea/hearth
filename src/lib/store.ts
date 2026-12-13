@@ -44,6 +44,8 @@ interface HearthState {
   network: NetworkInfo | null;
   config: AppConfig | null;
   servers: Record<string, ServerSummary>;
+  /** Порядок серверов в списке слева (id). */
+  order: string[];
   consoles: Record<string, ConsoleLine[]>;
   install: Record<string, InstallProgress | undefined>;
   /** Ход пробного запуска (сервер из сборки лаунчера): последнее событие. */
@@ -90,6 +92,10 @@ interface HearthState {
 
   init(): Promise<void>;
   refreshServers(): Promise<void>;
+  /** Переставить сервер: сохраняет новый порядок на диске. */
+  reorderServers(ids: string[]): Promise<void>;
+  /** Переименовать сервер. Возвращает false, если не получилось (ошибка уже показана). */
+  renameServer(id: string, name: string): Promise<boolean>;
   loadConsole(id: string): Promise<void>;
   navigate(view: View): void;
   openServer(id: string, tab?: ServerTab): void;
@@ -110,6 +116,7 @@ export const useHearth = create<HearthState>((set, get) => ({
   network: null,
   config: null,
   servers: {},
+  order: [],
   consoles: {},
   install: {},
   trial: {},
@@ -242,6 +249,7 @@ export const useHearth = create<HearthState>((set, get) => ({
         network,
         config,
         servers,
+        order: list.map((s) => s.meta.id),
         runningSince,
         view: list.length > 0 ? { kind: "server", id: list[0].meta.id, tab: "overview" } : { kind: "welcome" },
       });
@@ -258,7 +266,29 @@ export const useHearth = create<HearthState>((set, get) => ({
 
   async refreshServers() {
     const list = await api.listServers();
-    set({ servers: Object.fromEntries(list.map((s) => [s.meta.id, s])) });
+    set({ servers: Object.fromEntries(list.map((s) => [s.meta.id, s])), order: list.map((s) => s.meta.id) });
+  },
+
+  async reorderServers(ids) {
+    const previous = get().order;
+    set({ order: ids });
+    try {
+      const list = await api.reorderServers(ids);
+      set({ order: list.map((s) => s.meta.id) });
+    } catch (e) {
+      set({ order: previous });
+      get().toastError(e);
+    }
+  },
+
+  async renameServer(id, name) {
+    try {
+      setMeta(await api.updateServer(id, { name: name.trim() }));
+      return true;
+    } catch (e) {
+      get().toastError(e);
+      return false;
+    }
   },
 
   async loadConsole(id) {
@@ -305,9 +335,12 @@ export const useHearth = create<HearthState>((set, get) => ({
     set((st) => {
       const servers = { ...st.servers };
       delete servers[id];
-      const remaining = Object.keys(servers);
+      const order = st.order.filter((o) => o !== id);
+      const remaining = order.filter((o) => o in servers);
+      if (!remaining.length) remaining.push(...Object.keys(servers));
       return {
         servers,
+        order,
         view: remaining.length ? { kind: "server", id: remaining[0], tab: "overview" } : { kind: "welcome" },
       };
     });

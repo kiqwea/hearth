@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
-import { FolderOpen, Play, RotateCw, Square } from "lucide-react";
+import { FolderOpen, Pencil, Play, RotateCw, Square } from "lucide-react";
 
 import type { ServerSummary } from "../../bindings/ServerSummary";
-import { Button, Chip, Dialog, IconButton, Spinner, StatusPill } from "../../components/ui";
+import { Button, Chip, Dialog, IconButton, RenameInput, Spinner, StatusPill } from "../../components/ui";
 import { t } from "../../i18n";
 import { api, isHearthError } from "../../lib/api";
 import { formatGb, formatUptime, isModded, isPaperLike, serverTitle, statusText, statusTone } from "../../lib/format";
@@ -87,6 +87,8 @@ function Header({ server }: { server: ServerSummary }) {
   const { meta, status } = server;
   const since = useHearth((s) => s.runningSince[meta.id]);
   const toastError = useHearth((s) => s.toastError);
+  const renameServer = useHearth((s) => s.renameServer);
+  const [renaming, setRenaming] = useState(false);
   const now = useNow();
   const [pending, setPending] = useState(false);
   const [killDialog, setKillDialog] = useState<null | "manual" | "timeout">(null);
@@ -110,7 +112,30 @@ function Header({ server }: { server: ServerSummary }) {
   return (
     <header className="flex flex-wrap items-start justify-between gap-4">
       <div className="flex flex-col gap-2.5 min-w-0">
-        <h1 className="m-0 text-[28px] font-bold tracking-tight break-words">{meta.name}</h1>
+        {renaming ? (
+          <RenameInput
+            value={meta.name}
+            label={t.app.renameField}
+            className="h-11 text-[24px] font-bold w-[min(480px,100%)]"
+            onSave={async (name) => {
+              const ok = await renameServer(meta.id, name);
+              if (ok) setRenaming(false);
+              return ok;
+            }}
+            onCancel={() => setRenaming(false)}
+          />
+        ) : (
+          <div className="group flex items-start gap-2 min-w-0">
+            <h1 className="m-0 text-[28px] font-bold tracking-tight break-words min-w-0">{meta.name}</h1>
+            <IconButton
+              label={t.app.rename}
+              onClick={() => setRenaming(true)}
+              className="shrink-0 mt-0.5 !w-9 !h-9 !bg-transparent hover:!bg-hover opacity-60 group-hover:opacity-100 focus-visible:opacity-100"
+            >
+              <Pencil size={17} aria-hidden="true" />
+            </IconButton>
+          </div>
+        )}
         <div className="flex flex-wrap items-center gap-2">
           <StatusPill tone={statusTone(status)}>{pillText}</StatusPill>
           <Chip>{serverTitle(meta)}</Chip>

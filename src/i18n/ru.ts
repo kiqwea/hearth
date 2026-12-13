@@ -16,6 +16,12 @@ export const ru = {
     servers: "Серверы",
     newServer: "Новый сервер",
     appSettings: "Настройки Hearth",
+    rename: "Переименовать",
+    renameField: "Новое название сервера",
+    moveUp: "Переместить выше",
+    moveDown: "Переместить ниже",
+    serverMenu: (name: string) => `Действия с сервером «${name}»`,
+    reorderHint: "Перетащите, чтобы поменять порядок. Правая кнопка — меню.",
     soon: "скоро",
   },
 

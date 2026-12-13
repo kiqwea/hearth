@@ -68,6 +68,8 @@ export interface HearthApi {
   listVersions(loader: Loader, includeUnstable: boolean): Promise<GameVersion[]>;
   listJava(): Promise<InstalledJava[]>;
   listServers(): Promise<ServerSummary[]>;
+  /** Новый порядок серверов в списке слева; возвращает список уже в этом порядке. */
+  reorderServers(ids: string[]): Promise<ServerSummary[]>;
   getServer(id: string): Promise<ServerSummary>;
   createServer(request: CreateServerRequest): Promise<ServerMeta>;
 
@@ -214,6 +216,7 @@ const tauriApi: HearthApi = {
   listJava: () => invoke("list_java"),
 
   listServers: () => invoke("list_servers"),
+  reorderServers: (ids) => invoke("reorder_servers", { ids }),
   getServer: (id) => invoke("get_server", { id }),
   createServer: (request) => invoke("create_server", { request }),
   listLauncherInstances: () => invoke("list_launcher_instances"),

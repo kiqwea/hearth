@@ -326,6 +326,14 @@ export function createMockApi(): HearthApi {
     },
     listJava: async () => [{ major: 25, release: "jdk-25.0.5.1+2", image: "jre" }],
     listServers: async () => [...servers.keys()].map(summary),
+    reorderServers: async (ids) => {
+      const entries = [...servers.entries()];
+      const pos = (id: string) => (ids.indexOf(id) < 0 ? Infinity : ids.indexOf(id));
+      entries.sort((a, b) => pos(a[0]) - pos(b[0]));
+      servers.clear();
+      for (const [id, s] of entries) servers.set(id, s);
+      return [...servers.keys()].map(summary);
+    },
     getServer: async (id) => summary(id),
     createServer: async (req) => {
       const id = `server-${Math.random().toString(16).slice(2, 8)}`;

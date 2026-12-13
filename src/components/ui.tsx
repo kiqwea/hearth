@@ -1,6 +1,6 @@
 // Базовые элементы интерфейса в стиле Hearth.
 
-import { useEffect, useId, useRef, type ButtonHTMLAttributes, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from "react";
 
 import type { Tone } from "../lib/format";
 
@@ -250,5 +250,69 @@ export function Dialog({
         </div>
       )}
     </dialog>
+  );
+}
+
+/**
+ * Поле для переименования на месте: Enter или уход фокуса — сохранить, Esc — отменить.
+ * `onSave` возвращает false, если сохранить не удалось: тогда поле остаётся открытым.
+ */
+export function RenameInput({
+  value,
+  label,
+  onSave,
+  onCancel,
+  className = "",
+}: {
+  value: string;
+  label: string;
+  onSave: (name: string) => Promise<boolean>;
+  onCancel: () => void;
+  className?: string;
+}) {
+  const [text, setText] = useState(value);
+  const [saving, setSaving] = useState(false);
+  const done = useRef(false);
+  const ref = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    ref.current?.focus();
+    ref.current?.select();
+  }, []);
+
+  async function commit() {
+    if (done.current || saving) return;
+    const name = text.trim();
+    if (!name || name === value) {
+      done.current = true;
+      onCancel();
+      return;
+    }
+    setSaving(true);
+    const ok = await onSave(name);
+    setSaving(false);
+    if (ok) done.current = true;
+    else ref.current?.focus();
+  }
+
+  return (
+    <input
+      ref={ref}
+      value={text}
+      maxLength={64}
+      aria-label={label}
+      disabled={saving}
+      onChange={(e) => setText(e.target.value)}
+      onBlur={() => void commit()}
+      onClick={(e) => e.stopPropagation()}
+      onKeyDown={(e) => {
+        e.stopPropagation();
+        if (e.key === "Enter") void commit();
+        if (e.key === "Escape") {
+          done.current = true;
+          onCancel();
+        }
+      }}
+      className={`px-2 rounded-lg border border-accent bg-card text-ink outline-none disabled:opacity-60 min-w-0 ${className}`}
+    />
   );
 }

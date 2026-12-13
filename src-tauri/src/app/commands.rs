@@ -35,6 +35,7 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         list_versions,
         list_java,
         list_servers,
+        reorder_servers,
         get_server,
         create_server,
         list_launcher_instances,
@@ -325,6 +326,11 @@ fn list_java(state: State<'_, AppState>) -> Vec<InstalledJava> {
 #[tauri::command]
 fn list_servers(state: State<'_, AppState>) -> Vec<ServerSummary> {
     state.manager.list()
+}
+
+#[tauri::command]
+async fn reorder_servers(state: State<'_, AppState>, ids: Vec<String>) -> Result<Vec<ServerSummary>> {
+    state.manager.reorder(ids).await
 }
 
 #[tauri::command]

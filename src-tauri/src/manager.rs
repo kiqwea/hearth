@@ -484,6 +484,12 @@ impl ServerManager {
             .collect()
     }
 
+    /// Новый порядок серверов в списке слева.
+    pub async fn reorder(&self, ids: Vec<String>) -> Result<Vec<ServerSummary>> {
+        self.store().set_order(&ids).await?;
+        Ok(self.list())
+    }
+
     pub fn get(&self, id: &str) -> Result<ServerSummary> {
         Ok(self.summary(self.store().load(id)?))
     }
