@@ -11,7 +11,9 @@ import type { AppConfig } from "../bindings/AppConfig";
 import type { BackupInfo } from "../bindings/BackupInfo";
 import type { ModList } from "../bindings/ModList";
 import type { ModSearch } from "../bindings/ModSearch";
+import type { PackDiff } from "../bindings/PackDiff";
 import type { PackFormat } from "../bindings/PackFormat";
+import type { PackSyncResult } from "../bindings/PackSyncResult";
 import type { PackOptions } from "../bindings/PackOptions";
 import type { PackSummary } from "../bindings/PackSummary";
 import type { PregenStatus } from "../bindings/PregenStatus";
@@ -153,6 +155,10 @@ export interface HearthApi {
   pregenCancel(id: string): Promise<void>;
 
   // Сборка модов для друзей (Fabric)
+  /** Чем моды сервера отличаются от сборки лаунчера. `null` — сервер не из сборки. */
+  packDiff(id: string): Promise<PackDiff | null>;
+  /** Поставить на сервер версии модов из сборки. */
+  syncWithPack(id: string, removeMissing: boolean): Promise<PackSyncResult>;
   packPreview(id: string, options: PackOptions): Promise<PackSummary>;
   exportPack(id: string, options: PackOptions, format: PackFormat, dest: string): Promise<PackSummary>;
   /** Окно «Сохранить как» с нужным расширением. `null`, если пользователь передумал. */
@@ -275,6 +281,8 @@ const tauriApi: HearthApi = {
   pregenStart: (id, radius) => invoke("pregen_start", { id, radius }),
   pregenStatus: (id) => invoke("pregen_status", { id }),
   pregenCancel: (id) => invoke("pregen_cancel", { id }),
+  packDiff: (id) => invoke("pack_diff", { id }),
+  syncWithPack: (id, removeMissing) => invoke("sync_with_pack", { id, removeMissing }),
   packPreview: (id, options) => invoke("pack_preview", { id, options }),
   exportPack: (id, options, format, dest) => invoke("export_pack", { id, options, format, dest }),
   pickSave: async (defaultName, extension, label) => {

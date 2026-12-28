@@ -89,13 +89,18 @@ export function Sidebar() {
       const next = moved(ids, p.id, to);
       if (next.join() !== ids.join()) void reorderServers(next);
     };
+    // Жест отменён (например, список стали прокручивать пальцем): это не «отпустили».
+    const onCancel = () => {
+      press.current = null;
+      setDrag(null);
+    };
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
-    window.addEventListener("pointercancel", onUp);
+    window.addEventListener("pointercancel", onCancel);
     return () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
-      window.removeEventListener("pointercancel", onUp);
+      window.removeEventListener("pointercancel", onCancel);
     };
   });
 
@@ -179,6 +184,8 @@ export function Sidebar() {
                   if ((e.target as HTMLElement).closest("[data-server-name]")) setRenaming(meta.id);
                 }}
                 onContextMenu={(e) => {
+                  // В поле переименования — обычное меню «Вставить».
+                  if (renaming === meta.id) return;
                   e.preventDefault();
                   setMenu({ id: meta.id, x: e.clientX, y: e.clientY });
                 }}

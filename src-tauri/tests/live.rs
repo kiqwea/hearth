@@ -199,6 +199,10 @@ fn free_port() -> u16 {
 }
 
 async fn run_server(loader: Loader) {
+    run_server_version(loader, None).await;
+}
+
+async fn run_server_version(loader: Loader, version: Option<&str>) {
     // Java и кэш API переживают запуски тестов, серверы каждый раз новые.
     let shared = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("hearth-live");
     let servers = tempfile::tempdir().unwrap();
@@ -208,7 +212,7 @@ async fn run_server(loader: Loader) {
     let manager = test_manager(&paths, &http, servers.path(), sink.clone());
 
     let versions = providers::list_versions(&http, loader, false).await.unwrap();
-    let version = versions.first().expect("есть хотя бы одна версия").id.clone();
+    let version = version.map_or_else(|| versions.first().expect("есть хотя бы одна версия").id.clone(), str::to_string);
     println!("== {loader:?} {version}");
 
     let meta = manager
@@ -269,6 +273,20 @@ async fn run_server(loader: Loader) {
         assert!(restarted.elapsed() < Duration::from_secs(300));
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
+
+    // Перезапуск посреди копирования мира: копия целая, сервер снова работает.
+    let restart = async {
+        while !manager.backup_in_progress(&id) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        manager.restart(&id).await
+    };
+    let (backup, restarted) = tokio::join!(manager.backup(&id, BackupKind::Manual), restart);
+    let backup = backup.unwrap().expect("мир есть");
+    restarted.unwrap();
+    assert!(zip_names(&manager.store().backups_dir(&id).join(&backup.file)).contains(&"world/level.dat".to_string()));
+    wait_running(&manager, &id).await;
+
     manager.stop_all(STOP_TIMEOUT).await;
     assert!(!manager.has_running());
 }
@@ -277,6 +295,13 @@ async fn run_server(loader: Loader) {
 #[ignore]
 async fn live_vanilla() {
     run_server(Loader::Vanilla).await;
+}
+
+/// Minecraft 1.16.5 работает на Java 8: у неё нет части современных флагов.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn live_vanilla_java8() {
+    run_server_version(Loader::Vanilla, Some("1.16.5")).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -712,7 +737,9 @@ async fn live_upgrade() {
     assert_eq!(result.backup.as_ref().map(|b| b.kind), Some(BackupKind::BeforeUpdate));
     let mods = manager.mods(&id).await.unwrap();
     println!("== моды после: {:?}", mods.items.iter().map(|m| (&m.title, &m.version)).collect::<Vec<_>>());
-    assert!(mods.items.iter().any(|m| m.title == "Lithium" && m.version.as_deref().is_some_and(|v| v.contains(&latest))));
+    // Не по номеру версии игры: один файл мода бывает сразу для нескольких версий.
+    let want = plan.mods.iter().find(|m| m.title == "Lithium").and_then(|m| m.new_version.clone());
+    assert!(mods.items.iter().any(|m| m.title == "Lithium" && m.version == want));
     manager.start(&id).await.unwrap();
     wait_running(&manager, &id).await;
     assert!(
@@ -1109,13 +1136,15 @@ async fn trial_run_bmc6() {
         copy_dir(&source.join("server").join(dir), &game.join(dir));
     }
     std::fs::copy(source.join("server/user_jvm_args.txt"), game.join("user_jvm_args.txt")).unwrap();
-    std::fs::remove_file(game.join("mods/balm-neoforge-26.1.2-26.1.2.15.jar")).unwrap();
-    for extra in [
-        "ScalableLux-0.2.0+neoforge.cd0897f-all.jar",
-        "RoughlyEnoughItems-26.1.819.jar",
-        "mapdistancefix-neoforge-1.1.2+mc26.jar",
-    ] {
-        std::fs::copy(instance_mods.join(extra), game.join("mods").join(extra)).unwrap();
+    // По началу имени: версии в сборке и на сервере обновляются.
+    let find = |dir: &std::path::Path, prefix: &str| {
+        let name = |e: std::fs::DirEntry| e.file_name().to_string_lossy().into_owned();
+        std::fs::read_dir(dir).unwrap().flatten().map(name).find(|n| n.starts_with(prefix)).unwrap_or_else(|| panic!("нет {prefix}"))
+    };
+    std::fs::remove_file(game.join("mods").join(find(&game.join("mods"), "balm-"))).unwrap();
+    for prefix in ["ScalableLux-", "RoughlyEnoughItems-", "mapdistancefix-"] {
+        let extra = find(&instance_mods, prefix);
+        std::fs::copy(instance_mods.join(&extra), game.join("mods").join(&extra)).unwrap();
     }
     meta.installed = true;
     meta.jar = source_meta["jar"].as_str().map(String::from);
@@ -1145,7 +1174,7 @@ async fn trial_run_bmc6() {
     assert!(report.added.iter().any(|m| m.file.starts_with("balm-")), "Balm не доложен");
     assert!(!report.removed.iter().any(|m| m.file.starts_with("waystones")), "Waystones убран зря: Balm доложен");
     assert!(report.removed.iter().any(|m| m.file.starts_with("ScalableLux")), "ScalableLux не убран");
-    assert!(game.join("mods-disabled/ScalableLux-0.2.0+neoforge.cd0897f-all.jar").is_file());
+    assert!(game.join("mods-disabled").join(find(&instance_mods, "ScalableLux-")).is_file());
 }
 
 /// Весь путь мастера «Из сборки Hearth Launcher» на настоящей сборке: раскладка модов,
@@ -1279,4 +1308,129 @@ async fn from_launcher_fabric_all() {
 #[ignore]
 async fn from_launcher_bmc6() {
     run_from_launcher("bmc6", 6144, false, &[]).await;
+}
+
+/// Сверка модов со сборкой: на сервере подменяем один мод «старой версией»,
+/// второй удаляем, третий кладём «убранным из сборки» и приводим всё к сборке.
+/// Сервер не запускается, сборка только читается.
+/// `cargo test --test live pack_sync -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn pack_sync() {
+    let shared = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("hearth-live");
+    let paths = Paths::new(shared.join("config"), shared.join("data"));
+    let http = Http::new(shared.join("cache")).unwrap();
+    let servers = tempfile::tempdir().unwrap();
+    let manager = test_manager(&paths, &http, servers.path(), Arc::new(PrintSink::default()));
+    let instance_id = "test-1.21.4-fabric";
+    let sort = manager.sort_instance_mods(instance_id).await.unwrap();
+    let on_server: Vec<_> = sort.mods.iter().filter(|m| m.place.on_server() && !m.mod_ids.is_empty()).collect();
+    let id = manager
+        .create_from_instance(hearth_lib::fromlauncher::CreateFromInstanceRequest {
+            instance_id: instance_id.into(),
+            server_mods: on_server.iter().map(|m| m.file.clone()).collect(),
+            name: "Сверка".into(),
+            memory_mb: 2048,
+            port: Some(free_port()),
+            game_mode: GameMode::Survival,
+            difficulty: Difficulty::Normal,
+            max_players: 4,
+            seed: None,
+            eula_accepted: true,
+            pirate_mode: false,
+            nick_protection: false,
+            ely_skins: false,
+        })
+        .await
+        .unwrap()
+        .id;
+    let diff = manager.pack_diff(&id).await.unwrap().expect("сборка есть");
+    assert!(!diff.has_changes() && diff.other_game.is_none(), "сразу после создания всё совпадает: {diff:?}");
+
+    let mods = manager.store().game_dir(&id).join("mods");
+    let fake_jar = |file: &str, mod_id: &str| {
+        use std::io::Write;
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(mods.join(file)).unwrap());
+        zip.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default()).unwrap();
+        write!(zip, r#"{{"id":"{mod_id}","version":"0.0.1"}}"#).unwrap();
+        zip.finish().unwrap();
+    };
+    let old = on_server[0];
+    std::fs::remove_file(mods.join(&old.file)).unwrap();
+    fake_jar("old-version.jar", &old.mod_ids[0]);
+    fake_jar("only-here.jar", "only_here");
+    // «Убран из сборки»: дописываем в список прошлой сверки.
+    fake_jar("gone.jar", "gone_mod");
+    let baseline = manager.store().server_root(&id).join("launcher-mods.json");
+    let mut keys: Vec<String> = serde_json::from_slice(&std::fs::read(&baseline).unwrap()).unwrap();
+    keys.push("gone_mod".into());
+    std::fs::write(&baseline, serde_json::to_vec(&keys).unwrap()).unwrap();
+
+    let diff = manager.pack_diff(&id).await.unwrap().unwrap();
+    println!("== разница: {diff:#?}");
+    assert_eq!(diff.changed.len(), 1);
+    assert_eq!((diff.changed[0].server_file.as_str(), &diff.changed[0].instance_file), ("old-version.jar", &old.file));
+    assert_eq!(diff.removed.iter().map(|m| m.file.as_str()).collect::<Vec<_>>(), ["gone.jar"]);
+    assert_eq!(diff.only_server, ["only-here.jar"]);
+
+    // Без удаления: лишний мод остаётся и по-прежнему виден в разнице.
+    let r = manager.sync_with_pack(&id, false).await.unwrap();
+    assert_eq!((r.updated, r.added, r.removed), (1, 0, 0));
+    assert!(mods.join(&old.file).is_file() && !mods.join("old-version.jar").exists());
+    let diff = manager.pack_diff(&id).await.unwrap().unwrap();
+    assert!(diff.changed.is_empty() && diff.removed.len() == 1, "{diff:?}");
+
+    let r = manager.sync_with_pack(&id, true).await.unwrap();
+    assert_eq!(r.removed, 1);
+    assert!(!mods.join("gone.jar").exists() && mods.join("only-here.jar").is_file());
+    assert!(manager.store().game_dir(&id).join("mods-disabled").join("gone.jar").is_file());
+    assert!(!manager.pack_diff(&id).await.unwrap().unwrap().has_changes());
+}
+
+/// Сверка на настоящем BMC6: копия рабочего сервера из Hearth, моды которого
+/// отстали от сборки, приводится к сборке и должна запуститься со своим миром.
+/// Сервер и сборка владельца только читаются.
+/// `cargo test --test live pack_sync_bmc6 -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn pack_sync_bmc6() {
+    let local = std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap());
+    let source = local.join("Hearth/servers/bmc6-s-lizoy-bd363d");
+    let shared = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("hearth-live");
+    let paths = Paths::new(shared.join("config"), local.join("Hearth"));
+    let http = Http::new(shared.join("cache")).unwrap();
+    let servers = tempfile::tempdir().unwrap();
+    let manager = test_manager(&paths, &http, servers.path(), Arc::new(PrintSink::default()));
+    let id = "bmc6-sync";
+    let root = servers.path().join(id);
+    for dir in ["libraries", "mods", "config", "defaultconfigs", "world"] {
+        copy_dir(&source.join("server").join(dir), &root.join("server").join(dir));
+    }
+    for file in ["server.properties", "user_jvm_args.txt", "usercache.json"] {
+        std::fs::copy(source.join("server").join(file), root.join("server").join(file)).unwrap();
+    }
+    std::fs::copy(source.join("server.json"), root.join("server.json")).unwrap();
+    // Чужой адрес playit и порт рабочего сервера копии не нужны.
+    manager.store().modify(id, |m| m.playit = None).await.unwrap();
+    let port = hearth_lib::servers::PropertyEntry { key: "server-port".into(), value: free_port().to_string() };
+    manager.set_properties(id, vec![port]).await.unwrap();
+
+    let diff = manager.pack_diff(id).await.unwrap().expect("сборка BMC6 есть");
+    println!("== до: разных {}, добавить {:?}, убраны {:?}", diff.changed.len(), diff.added, diff.removed);
+    let started = Instant::now();
+    let r = manager.sync_with_pack(id, false).await.unwrap();
+    println!("== сверка за {:?}: {} / {} / {}, копия {:?}", started.elapsed(), r.updated, r.added, r.removed, r.backup);
+    assert_eq!(r.updated as usize, diff.changed.len());
+    assert!(r.backup.is_some() || !root.join("server/world").is_dir());
+    let after = manager.pack_diff(id).await.unwrap().unwrap();
+    assert!(after.changed.is_empty() && after.added.is_empty(), "после сверки: {after:?}");
+
+    let started = Instant::now();
+    manager.start(id).await.unwrap();
+    wait_running(&manager, id).await;
+    println!("== запущен за {:?}", started.elapsed());
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(manager.status(id), ServerStatus::Running, "не упал сразу после запуска");
+    manager.stop(id, STOP_TIMEOUT).await.unwrap();
+    println!("== остановлен: {:?}", manager.status(id));
 }

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ArrowRight, Check, Info, ShieldCheck, X } from "lucide-react";
+import { ArrowRight, Check, Info, Settings, ShieldCheck, Terminal, X } from "lucide-react";
 
 import type { Difficulty } from "../../bindings/Difficulty";
 import type { GameMode } from "../../bindings/GameMode";
@@ -66,6 +66,13 @@ export function Wizard() {
     elySkins: true,
   }));
   const [createdId, setCreatedId] = useState<string | null>(null);
+  const setWizardServer = useHearth((s) => s.setWizardServer);
+
+  // Сервер уже создан: «Новый сервер» в боковой панели должен открыть чистый мастер.
+  useEffect(() => {
+    setWizardServer(createdId);
+    return () => setWizardServer(null);
+  }, [createdId, setWizardServer]);
 
   useEffect(() => {
     api.listLauncherInstances().then(setInstances, (e) => {
@@ -115,7 +122,7 @@ export function Wizard() {
             instance={instance}
             form={form}
             sort={currentSort}
-            setSort={(s) => setSort({ instanceId: instance.id, sort: s })}
+            setSort={(s) => setSort(s && { instanceId: instance.id, sort: s })}
             overrides={overrides}
             setOverrides={setOverrides}
             onBack={() => setStep(1)}
@@ -129,7 +136,11 @@ export function Wizard() {
             overrides={overrides}
             createdId={createdId}
             setCreatedId={setCreatedId}
-            onBack={() => setStep((lastStep - 1) as Step)}
+            onBack={(stale) => {
+              // Сервер не создался: моды сборки могли измениться, список перечитаем заново.
+              if (stale) setSort(null);
+              setStep((lastStep - 1) as Step);
+            }}
           />
         )}
       </div>
@@ -213,9 +224,12 @@ function FormStep({
   const maxGb = totalMb > 0 ? Math.max(2, Math.min(32, Math.floor((totalMb * 0.75) / 1024))) : 16;
   const latestStable = versions?.find((v) => v.stable)?.id;
   const nameOk = form.name.trim().length > 0 && form.name.trim().length <= 64;
-  const portOk = form.port >= 1024 && form.port <= 65535;
+  const portOk = Number.isInteger(form.port) && form.port >= 1024 && form.port <= 65535;
+  const slotsOk = Number.isInteger(form.maxPlayers) && form.maxPlayers >= 1 && form.maxPlayers <= 1000;
   const launcher = form.source === "launcher";
-  const canContinue = nameOk && portOk && form.maxPlayers >= 1 && (launcher ? instance !== null : form.version !== "");
+  // Версия должна быть из списка именно этого ядра: список мог ещё не загрузиться после смены ядра.
+  const versionOk = versions?.some((v) => v.id === form.version) ?? false;
+  const canContinue = nameOk && portOk && slotsOk && (launcher ? instance !== null : versionOk);
   // Ядро, от которого зависят пиратские настройки: у сборки — её загрузчик.
   const loader = launcher && instance ? instance.loader : form.loader;
 
@@ -340,9 +354,9 @@ function FormStep({
                 type="number"
                 min={1}
                 max={1000}
-                value={form.maxPlayers}
-                onChange={(e) => update("maxPlayers", Math.max(1, Math.min(1000, Number(e.target.value) || 1)))}
-                className={inputClass}
+                value={numberText(form.maxPlayers)}
+                onChange={(e) => update("maxPlayers", parseNumber(e.target.value))}
+                className={`${inputClass} ${slotsOk ? "" : "border-err"}`}
               />
             )}
           </Field>
@@ -403,8 +417,8 @@ function FormStep({
                 type="number"
                 min={1024}
                 max={65535}
-                value={form.port}
-                onChange={(e) => update("port", Number(e.target.value))}
+                value={numberText(form.port)}
+                onChange={(e) => update("port", parseNumber(e.target.value))}
                 className={`${inputClass} font-mono ${portOk ? "" : "border-err"}`}
               />
             )}
@@ -420,6 +434,15 @@ function FormStep({
       </footer>
     </>
   );
+}
+
+/** Пустое числовое поле — NaN: так его можно стереть и набрать заново. */
+function parseNumber(text: string): number {
+  return text.trim() === "" ? NaN : Number(text);
+}
+
+function numberText(n: number): number | string {
+  return Number.isNaN(n) ? "" : n;
 }
 
 function ToggleRow({
@@ -467,14 +490,36 @@ function InstallStep({
   const refreshServers = useHearth((s) => s.refreshServers);
   const openServer = useHearth((s) => s.openServer);
 
+  const closeToTray = useHearth((s) => s.config?.closeToTray ?? false);
+
   const state = server?.status.state;
-  const done = state === "running";
+  // Дошёл до «Работает» хотя бы раз: если его потом остановят, мастер всё равно закончен.
+  const [done, setDone] = useState(false);
+  /** Сервер упал или остановился, не дойдя до «Работает». */
+  const [died, setDied] = useState(false);
+  const sawStart = useRef(false);
   // Последний активный шаг: при ошибке подсвечиваем именно его.
   const lastActive = useRef(0);
 
+  useEffect(() => {
+    if (state === "starting" || state === "running" || state === "stopping") sawStart.current = true;
+    if (state === "running") setDone(true);
+    if (working || done || error) return;
+    if (createdId && (state === "crashed" || (state === "stopped" && sawStart.current))) {
+      setDied(true);
+      setError(t.wizard.firstRunFailed);
+    }
+  }, [state, working, done, error, createdId]);
+
+  const inFlight = useRef(false);
   async function begin() {
+    // Не `working`: второй щелчок может прийти раньше, чем состояние обновится.
+    if (inFlight.current) return;
+    inFlight.current = true;
     setWorking(true);
     setError(null);
+    setDied(false);
+    sawStart.current = false;
     try {
       let id = createdId;
       if (!id) {
@@ -501,6 +546,7 @@ function InstallStep({
     } catch (e) {
       setError(errorMessage(e));
     } finally {
+      inFlight.current = false;
       setWorking(false);
     }
   }
@@ -512,7 +558,7 @@ function InstallStep({
     if (progress) current = order[progress.stage];
     if (progress?.stage === "failed") current = lastActive.current;
     if (state === "starting") current = 3;
-    if (state === "running") current = 4;
+    if (state === "running" || done) current = 4;
     if (current >= 0) lastActive.current = current;
     const status = (i: number): StepState => {
       if (error && i === Math.max(current, 0)) return "failed";
@@ -535,7 +581,7 @@ function InstallStep({
       { title: progress?.stage === "server" ? progress.message : t.wizard.stepCore, state: status(2), bytes: progress?.stage === "server" ? bytes : null },
       { title: t.wizard.stepFirstRun, state: status(3) },
     ];
-  }, [progress, state, error, form.loader, form.version]);
+  }, [progress, state, done, error, form.loader, form.version]);
 
   const started = createdId !== null;
 
@@ -559,13 +605,9 @@ function InstallStep({
               </span>
             </div>
           ))}
-          {error && (
-            <div role="alert" className="mt-2 p-3 px-3.5 rounded-[10px] bg-err-bg text-err selectable">
-              <b>{t.wizard.failed}:</b> {error}
-            </div>
-          )}
         </Card>
       )}
+      {error && <WizardError text={error} />}
 
       {started && !done && !error && (
         <div className="flex gap-3 items-start px-4 py-3 rounded-xl bg-accent-soft text-accent-text">
@@ -577,7 +619,7 @@ function InstallStep({
         </div>
       )}
 
-      {started && !done && !error && (
+      {started && !done && !error && closeToTray && (
         <p className="m-0 flex gap-2.5 items-start text-muted text-[13px]">
           <Info size={18} className="shrink-0" aria-hidden="true" />
           {t.wizard.trayHint}
@@ -601,16 +643,39 @@ function InstallStep({
             <ArrowRight size={16} strokeWidth={2.2} aria-hidden="true" />
           </Button>
         ) : error ? (
-          <Button variant="primary" onClick={begin} disabled={working}>
-            {t.actions.retry}
-          </Button>
+          <span className="flex flex-wrap gap-2.5">
+            {createdId && <AfterErrorButton serverId={createdId} console={died} />}
+            <Button variant="primary" onClick={begin} disabled={working || (!createdId && !accepted)}>
+              {t.actions.retry}
+            </Button>
+          </span>
         ) : (
-          <Button variant="primary" onClick={begin} disabled={!accepted || started}>
+          <Button variant="primary" onClick={begin} disabled={!accepted || started || working}>
+            {working && !started && <Spinner className="!w-4 !h-4 !border-2" />}
             {t.wizard.createAndStart}
           </Button>
         )}
       </footer>
     </>
+  );
+}
+
+export function WizardError({ text }: { text: string }) {
+  return (
+    <div role="alert" className="p-3 px-3.5 rounded-[10px] bg-err-bg text-err selectable">
+      <b>{t.wizard.failed}:</b> {text}
+    </div>
+  );
+}
+
+/** Сервер создан, но не запустился: выход к его консоли или настройкам (например, сменить порт). */
+export function AfterErrorButton({ serverId, console }: { serverId: string; console: boolean }) {
+  const openServer = useHearth((s) => s.openServer);
+  return (
+    <Button onClick={() => openServer(serverId, console ? "console" : "settings")}>
+      {console ? <Terminal size={16} aria-hidden="true" /> : <Settings size={16} aria-hidden="true" />}
+      {console ? t.fromLauncher.openConsole : t.wizard.openSettings}
+    </Button>
   );
 }
 

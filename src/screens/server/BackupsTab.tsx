@@ -124,12 +124,18 @@ export function BackupsTab({ server }: { server: ServerSummary }) {
     }
   }
 
+  // Следующая правка должна опираться на уже сохранённую предыдущую, а не на старые настройки.
+  const [savingAuto, setSavingAuto] = useState(false);
   async function setAuto(patch: Partial<AutoBackup>) {
+    if (savingAuto) return;
+    setSavingAuto(true);
     try {
       await api.updateServer(meta.id, { autoBackup: { ...meta.autoBackup, ...patch } });
       await refreshServers();
     } catch (e) {
       toastError(e);
+    } finally {
+      setSavingAuto(false);
     }
   }
 
@@ -179,10 +185,10 @@ export function BackupsTab({ server }: { server: ServerSummary }) {
                     <RotateCcw size={15} aria-hidden="true" />
                     {t.backups.restore}
                   </Button>
-                  <IconButton label={t.backups.saveAs} className="!w-9 !h-9" onClick={() => void saveCopyAs(b)}>
+                  <IconButton label={t.backups.saveAs} className="!w-9 !h-9" disabled={working} onClick={() => void saveCopyAs(b)}>
                     <Download size={16} aria-hidden="true" />
                   </IconButton>
-                  <IconButton label={t.backups.delete} className="!w-9 !h-9 hover:!text-err" onClick={() => setDeleteAsk(b)}>
+                  <IconButton label={t.backups.delete} className="!w-9 !h-9 hover:!text-err" disabled={working} onClick={() => setDeleteAsk(b)}>
                     <Trash size={16} aria-hidden="true" />
                   </IconButton>
                 </span>
@@ -201,7 +207,7 @@ export function BackupsTab({ server }: { server: ServerSummary }) {
             <select
               id="auto-every"
               className={selectClass}
-              disabled={!meta.autoBackup.enabled}
+              disabled={!meta.autoBackup.enabled || savingAuto}
               value={meta.autoBackup.everyMinutes}
               onChange={(e) => void setAuto({ everyMinutes: Number(e.target.value) })}
             >
@@ -216,7 +222,7 @@ export function BackupsTab({ server }: { server: ServerSummary }) {
             <select
               id="auto-keep"
               className={selectClass}
-              disabled={!meta.autoBackup.enabled}
+              disabled={!meta.autoBackup.enabled || savingAuto}
               value={meta.autoBackup.keep}
               onChange={(e) => void setAuto({ keep: Number(e.target.value) })}
             >

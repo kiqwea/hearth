@@ -101,8 +101,25 @@ pub fn versions_from_response(resp: &VersionsResponse, include_unstable: bool) -
         .collect()
 }
 
+/// Сколько самых новых версий проверять на наличие стабильной сборки.
+const CHECK_NEWEST: usize = 5;
+
+/// У только что вышедшей версии Minecraft первые недели бывают лишь бета-сборки
+/// Paper. Такая версия считается предварительной: по умолчанию не предлагается.
 pub async fn list_versions(http: &Http, include_unstable: bool) -> Result<Vec<GameVersion>> {
-    Ok(versions_from_response(&versions(http).await?, include_unstable))
+    let mut list = versions_from_response(&versions(http).await?, include_unstable);
+    for v in list.iter_mut().filter(|v| v.stable).take(CHECK_NEWEST) {
+        match builds(http, &v.id, true).await {
+            Ok(b) if b.is_empty() => v.stable = false,
+            Ok(_) => break,
+            Err(e) => {
+                tracing::warn!("Paper {}: не удалось проверить сборки: {e}", v.id);
+                break;
+            }
+        }
+    }
+    list.retain(|v| include_unstable || v.stable);
+    Ok(list)
 }
 
 /// Самая свежая сборка из списка.
@@ -174,15 +191,13 @@ pub async fn resolve(http: &Http, id: &str) -> Result<ServerArtifact> {
         })?;
 
     let mut stable = builds(http, id, true).await?;
-    if stable.is_empty() && !is_stable_id(id) {
-        // У предварительных версий стабильных сборок обычно нет вовсе.
+    if stable.is_empty() {
+        // У предварительных версий стабильных сборок обычно нет вовсе. Сюда попадает
+        // только тот, кто выбрал такую версию сам («показывать снапшоты»).
         stable = builds(http, id, false).await?;
     }
-    let build = pick_build(stable).ok_or_else(|| {
-        Error::other(format!(
-            "Для Paper {id} пока нет стабильной сборки. Выберите другую версию или подождите выхода сборки."
-        ))
-    })?;
+    let build = pick_build(stable)
+        .ok_or_else(|| Error::other(format!("Для Paper {id} пока нет сборок. Выберите другую версию.")))?;
     if build.channel != "STABLE" {
         tracing::warn!("Paper {id}: используется нестабильная сборка {} ({})", build.id, build.channel);
     }

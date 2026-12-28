@@ -39,7 +39,7 @@ export function UpdateDialog() {
     } catch (e) {
       setPhase("idle");
       setProgress(null);
-      toast("error", `${t.update.checkFailed}: ${errorMessage(e)}`);
+      toast("error", `${t.update.installFailed}: ${errorMessage(e)}${running > 0 ? `. ${t.update.serversStopped}` : ""}`);
     }
   }
 

@@ -10,8 +10,15 @@ pub async fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
         tokio::fs::create_dir_all(parent).await?;
     }
     let tmp = tmp_path(path);
-    tokio::fs::write(&tmp, data).await?;
-    rename_with_retry(&tmp, path).await
+    let result = async {
+        tokio::fs::write(&tmp, data).await?;
+        rename_with_retry(&tmp, path).await
+    }
+    .await;
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(&tmp).await;
+    }
+    result
 }
 
 fn tmp_path(path: &Path) -> PathBuf {
@@ -19,18 +26,26 @@ fn tmp_path(path: &Path) -> PathBuf {
         .file_name()
         .map(|n| n.to_os_string())
         .unwrap_or_default();
-    name.push(".tmp");
+    // Имя своё у каждой записи: две одновременные записи одного файла не портят друг другу временный.
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    name.push(format!(".{}.tmp", SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     path.with_file_name(name)
 }
 
+/// Файл занят другой программой. Windows отвечает «Отказано в доступе», если занят
+/// файл назначения, и «Нарушение общего доступа» (32, 33), если занят исходный.
+fn is_locked(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::PermissionDenied || (cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33)))
+}
+
 /// На Windows антивирус или индексатор иногда держат только что созданный
-/// файл, и переименование падает с «Отказано в доступе». Пробуем несколько раз.
+/// файл, и переименование не удаётся. Пробуем несколько раз.
 pub async fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
     let mut attempt = 0;
     loop {
         match tokio::fs::rename(from, to).await {
             Ok(()) => return Ok(()),
-            Err(e) if attempt < 10 && e.kind() == std::io::ErrorKind::PermissionDenied => {
+            Err(e) if attempt < 10 && is_locked(&e) => {
                 attempt += 1;
                 tokio::time::sleep(Duration::from_millis(300)).await;
             }
@@ -45,7 +60,7 @@ pub fn rename_with_retry_sync(from: &Path, to: &Path) -> std::io::Result<()> {
     loop {
         match std::fs::rename(from, to) {
             Ok(()) => return Ok(()),
-            Err(e) if attempt < 10 && e.kind() == std::io::ErrorKind::PermissionDenied => {
+            Err(e) if attempt < 10 && is_locked(&e) => {
                 attempt += 1;
                 std::thread::sleep(Duration::from_millis(300));
             }

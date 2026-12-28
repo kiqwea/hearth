@@ -301,11 +301,24 @@ pub fn make_id(name: &str) -> String {
 #[derive(Clone, Debug)]
 pub struct ServerStore {
     root: PathBuf,
+    /// Чтение, правка и запись `server.json` идут по одной (см. `modify`).
+    meta_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+}
+
+/// Имя папки мира (`level-name`): одна обычная папка внутри папки сервера.
+/// Иначе замена мира удалила бы не то (`.` — это вся папка сервера).
+pub fn validate_level_name(name: &str) -> Result<()> {
+    let ok = !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.ends_with(['.', ' '])
+        && !name.chars().any(|c| c.is_control() || r#"<>:"/\|?*"#.contains(c));
+    if ok { Ok(()) } else { Err(Error::invalid(format!("Имя папки мира «{name}» не подходит: нужно простое имя папки, без путей"))) }
 }
 
 impl ServerStore {
     pub fn new(root: PathBuf) -> Self {
-        Self { root }
+        Self { root, meta_lock: Default::default() }
     }
 
     pub fn root(&self) -> &Path {
@@ -404,8 +417,25 @@ impl ServerStore {
         Ok(meta)
     }
 
+    /// Меняет в `server.json` только то, что меняет `change`: файл читается прямо
+    /// перед записью. Долгие операции (установка, проверка роутера) не должны
+    /// записывать метаданные, прочитанные в начале: за это время пользователь мог
+    /// поменять настройки.
+    pub async fn modify(&self, id: &str, change: impl FnOnce(&mut ServerMeta)) -> Result<ServerMeta> {
+        let _lock = self.meta_lock.lock().await;
+        let mut meta = self.load(id)?;
+        change(&mut meta);
+        self.save(&meta).await?;
+        Ok(meta)
+    }
+
+    /// Записывает метаданные целиком. Для правок существующего сервера — `modify`.
     pub async fn save(&self, meta: &ServerMeta) -> Result<()> {
         validate_id(&meta.id)?;
+        // Сервер могли удалить, пока шла долгая операция: папка не должна появиться снова.
+        if !self.server_root(&meta.id).is_dir() {
+            return Err(Error::ServerNotFound(meta.id.clone()));
+        }
         let data = serde_json::to_vec_pretty(meta).expect("meta serializes");
         fsx::write_atomic(&self.meta_path(&meta.id), &data).await?;
         Ok(())
@@ -575,6 +605,32 @@ mod tests {
 
         store.delete(&meta.id).await.unwrap();
         assert!(store.list().is_empty());
+    }
+
+    #[tokio::test]
+    async fn modify_keeps_other_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ServerStore::new(dir.path().to_path_buf());
+        let id = store.create(request("Старое")).await.unwrap().id;
+        store.modify(&id, |m| m.name = "Новое".into()).await.unwrap();
+        let meta = store.modify(&id, |m| m.installed = true).await.unwrap();
+        assert_eq!((meta.name.as_str(), meta.installed), ("Новое", true));
+        assert_eq!(store.load(&id).unwrap(), meta);
+
+        // Удалённый сервер не воскресает от запоздалой записи.
+        store.delete(&id).await.unwrap();
+        assert!(matches!(store.save(&meta).await, Err(Error::ServerNotFound(_))));
+        assert!(!store.server_root(&id).exists());
+    }
+
+    #[test]
+    fn level_names() {
+        for ok in ["world", "Мой мир", "world-2"] {
+            validate_level_name(ok).unwrap();
+        }
+        for bad in ["", ".", "..", "a/b", "a\\b", "C:", "мир."] {
+            assert!(validate_level_name(bad).is_err(), "{bad}");
+        }
     }
 
     #[tokio::test]

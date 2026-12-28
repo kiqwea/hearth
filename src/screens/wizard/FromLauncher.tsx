@@ -16,7 +16,7 @@ import { t } from "../../i18n";
 import { api, errorMessage } from "../../lib/api";
 import { authPluginName, formatMb, formatSize, formatWhen, isModded, loaderName, skinPluginName } from "../../lib/format";
 import { useHearth } from "../../lib/store";
-import { EulaCard, StepIcon, type StepState, type WizardForm } from "./Wizard";
+import { AfterErrorButton, EulaCard, StepIcon, WizardError, type StepState, type WizardForm } from "./Wizard";
 
 const tl = t.fromLauncher;
 
@@ -138,7 +138,7 @@ export function ModsStep({
   instance: LauncherInstance;
   form: WizardForm;
   sort: ModSort | null;
-  setSort: (s: ModSort) => void;
+  setSort: (s: ModSort | null) => void;
   overrides: Overrides;
   setOverrides: (f: (prev: Overrides) => Overrides) => void;
   onBack: () => void;
@@ -154,13 +154,17 @@ export function ModsStep({
     let cancelled = false;
     setError(null);
     api.sortLauncherMods(instance.id).then(
-      (s) => !cancelled && setSort(s),
+      (s) => !cancelled && setSortRef.current(s),
       (e) => !cancelled && setError(errorMessage(e)),
     );
     return () => {
       cancelled = true;
     };
-  }, [instance.id, sort, setSort, reload]);
+  }, [instance.id, sort, reload]);
+
+  // `setSort` создаётся заново при каждой отрисовке: в зависимостях он отменял бы запрос.
+  const setSortRef = useRef(setSort);
+  setSortRef.current = setSort;
 
   const counts = useMemo(() => {
     const mods = sort?.mods ?? [];
@@ -170,22 +174,25 @@ export function ModsStep({
       server: server.length,
       player: mods.length - server.length,
       unsure: mods.filter((m) => !m.sure && !(m.file in overrides)).length,
-      changed: Object.keys(overrides).length,
+      changed: mods.filter((m) => m.file in overrides).length,
       bytes: server.reduce((sum, m) => sum + m.sizeBytes, 0),
     };
   }, [sort, overrides]);
+
+  // Правок не осталось — и фильтра «Изменённые» больше нет.
+  const activeFilter = filter === "changed" && counts.changed === 0 ? "all" : filter;
 
   const shown = useMemo(() => {
     const q = query.trim().toLowerCase();
     return (sort?.mods ?? []).filter((m) => {
       const server = onServer(m, overrides);
-      if (filter === "server" && !server) return false;
-      if (filter === "player" && server) return false;
-      if (filter === "unsure" && (m.sure || m.file in overrides)) return false;
-      if (filter === "changed" && !(m.file in overrides)) return false;
+      if (activeFilter === "server" && !server) return false;
+      if (activeFilter === "player" && server) return false;
+      if (activeFilter === "unsure" && (m.sure || m.file in overrides)) return false;
+      if (activeFilter === "changed" && !(m.file in overrides)) return false;
       return !q || m.title.toLowerCase().includes(q) || m.file.toLowerCase().includes(q);
     });
-  }, [sort, overrides, filter, query]);
+  }, [sort, overrides, activeFilter, query]);
 
   function toggle(mod: SortedMod, value: boolean) {
     setOverrides((prev) => {
@@ -248,10 +255,13 @@ export function ModsStep({
         </p>
         {counts.unsure > 0 && <p className="m-0 text-[13px] text-soft">{tl.summaryUnsure(counts.unsure)}</p>}
         {!sort.online && (
-          <p className="m-0 flex gap-2 items-start text-[13px] text-warn">
-            <AlertTriangle size={16} className="shrink-0 mt-0.5" aria-hidden="true" />
-            {tl.offline}
-          </p>
+          <div className="flex flex-wrap gap-2 items-center text-[13px] text-warn">
+            <AlertTriangle size={16} className="shrink-0" aria-hidden="true" />
+            <span className="flex-1">{tl.offline}</span>
+            <Button size="sm" onClick={() => setSort(null)}>
+              {t.actions.retry}
+            </Button>
+          </div>
         )}
         {form.pirateMode && form.elySkins && has.skins && (
           <p className="m-0 flex gap-2 items-start text-[13px] text-soft">
@@ -270,7 +280,7 @@ export function ModsStep({
       <div className="flex flex-wrap items-center gap-2.5">
         <div role="group" aria-label={tl.filterAll} className="flex flex-wrap gap-1.5">
           {filters.map((f) => {
-            const active = f.value === filter;
+            const active = f.value === activeFilter;
             return (
               <button
                 key={f.value}
@@ -393,8 +403,10 @@ export function LauncherInstallStep({
   overrides: Overrides;
   createdId: string | null;
   setCreatedId: (id: string) => void;
-  onBack: () => void;
+  /** `stale` — создать сервер не вышло, список модов сборки надо перечитать. */
+  onBack: (stale: boolean) => void;
 }) {
+  const closeToTray = useHearth((s) => s.config?.closeToTray ?? false);
   const [accepted, setAccepted] = useState(false);
   const [working, setWorking] = useState(false);
   const [copying, setCopying] = useState(false);
@@ -421,7 +433,11 @@ export function LauncherInstallStep({
   const serverMods = useMemo(() => sort.mods.filter((m) => onServer(m, overrides)).map((m) => m.file), [sort, overrides]);
   const has = packHas(sort, overrides);
 
+  const inFlight = useRef(false);
   async function begin() {
+    // Не `working`: второй щелчок может прийти раньше, чем состояние обновится.
+    if (inFlight.current) return;
+    inFlight.current = true;
     setWorking(true);
     setError(null);
     setReport(null);
@@ -455,6 +471,7 @@ export function LauncherInstallStep({
       setError(errorMessage(e));
     } finally {
       setCopying(false);
+      inFlight.current = false;
       setWorking(false);
     }
   }
@@ -470,7 +487,7 @@ export function LauncherInstallStep({
     else if (createdId) current = 1;
     if (progress) current = order[progress.stage];
     if (progress?.stage === "failed") current = lastActive.current;
-    if (createdId && state !== "installing" && trial) current = 4;
+    if (createdId && state !== "installing" && progress?.stage !== "failed" && trial) current = 4;
     if (report) current = report.ok ? 5 : 4;
     if (current >= 0) lastActive.current = current;
     const failed = error !== null || (report !== null && !report.ok);
@@ -531,13 +548,9 @@ export function LauncherInstallStep({
               </span>
             </div>
           ))}
-          {error && (
-            <div role="alert" className="mt-2 p-3 px-3.5 rounded-[10px] bg-err-bg text-err selectable">
-              <b>{t.wizard.failed}:</b> {error}
-            </div>
-          )}
         </Card>
       )}
+      {error && <WizardError text={error} />}
 
       {started && !finished && !error && (
         <>
@@ -548,20 +561,23 @@ export function LauncherInstallStep({
               <span className="text-soft">{t.wizard.firewallText}</span>
             </span>
           </div>
-          <p className="m-0 flex gap-2.5 items-start text-muted text-[13px]">
-            <Info size={18} className="shrink-0" aria-hidden="true" />
-            {t.wizard.trayHint}
-          </p>
+          {closeToTray && (
+            <p className="m-0 flex gap-2.5 items-start text-muted text-[13px]">
+              <Info size={18} className="shrink-0" aria-hidden="true" />
+              {t.wizard.trayHint}
+            </p>
+          )}
         </>
       )}
 
       {report && createdId && <TrialResult report={report} serverId={createdId} />}
 
       <footer className="flex flex-wrap justify-between gap-2.5 pt-2 border-t border-line">
-        <Button variant="ghost" onClick={onBack} disabled={started}>
+        <Button variant="ghost" onClick={() => onBack(error !== null)} disabled={started}>
           {t.actions.back}
         </Button>
         <span className="flex flex-wrap gap-2.5">
+          {createdId && error && <AfterErrorButton serverId={createdId} console={false} />}
           {createdId && finished && !done && (
             <Button onClick={() => openServer(createdId, "console")}>
               <Terminal size={16} aria-hidden="true" />
@@ -574,7 +590,7 @@ export function LauncherInstallStep({
               <ArrowRight size={16} strokeWidth={2.2} aria-hidden="true" />
             </Button>
           ) : error || finished ? (
-            <Button variant="primary" onClick={begin} disabled={working}>
+            <Button variant="primary" onClick={begin} disabled={working || (!createdId && !accepted)}>
               {error && !createdId ? t.actions.retry : tl.tryAgain}
             </Button>
           ) : (

@@ -47,21 +47,29 @@ export function PlayersTab({ server }: { server: ServerSummary }) {
     void load();
   }, [load, onlineKey, status.state]);
 
-  async function act(action: PlayerAction, name: string, why: string | null = null) {
+  /** `true`, если получилось. */
+  async function act(action: PlayerAction, name: string, why: string | null = null): Promise<boolean> {
     setBusy(`${action}:${name}`);
     try {
       const reply = await api.playerAction(meta.id, action, name, why);
       toast("success", reply || t.players.done);
       // Сервер записывает списки в файлы не мгновенно.
       setTimeout(() => void load(), 600);
+      return true;
     } catch (e) {
       toastError(e);
+      return false;
     } finally {
       setBusy(null);
     }
   }
 
   const nickOk = NICK.test(nick.trim());
+  // Ник остаётся в поле, если не получилось или уже начали вводить другой.
+  const actNick = async (action: PlayerAction) => {
+    const name = nick.trim();
+    if (await act(action, name)) setNick((current) => (current.trim() === name ? "" : current));
+  };
 
   return (
     <div className="flex flex-col gap-[18px] max-w-[860px]">
@@ -86,7 +94,7 @@ export function PlayersTab({ server }: { server: ServerSummary }) {
             size="sm"
             className="!h-10"
             disabled={!running || !nickOk || busy !== null}
-            onClick={() => void act("whitelistAdd", nick.trim()).then(() => setNick(""))}
+            onClick={() => void actNick("whitelistAdd")}
           >
             {t.players.whitelistAdd}
           </Button>
@@ -94,7 +102,7 @@ export function PlayersTab({ server }: { server: ServerSummary }) {
             size="sm"
             className="!h-10"
             disabled={!running || !nickOk || busy !== null}
-            onClick={() => void act("op", nick.trim()).then(() => setNick(""))}
+            onClick={() => void actNick("op")}
           >
             {t.players.op}
           </Button>

@@ -7,7 +7,7 @@ use tauri_plugin_notification::NotificationExt;
 
 use super::AppState;
 use crate::events::Event;
-use crate::process::{ConsoleStream, ServerStatus};
+use crate::process::{log_message, strip_ansi, ConsoleStream, ServerStatus};
 
 /// Что сообщить: заголовок и текст.
 pub fn message(event: &Event, server_name: &str) -> Option<(String, String)> {
@@ -23,7 +23,7 @@ pub fn message(event: &Event, server_name: &str) -> Option<(String, String)> {
         Event::Console(c) => {
             let text = c.line.text.as_str();
             match c.line.stream {
-                ConsoleStream::Stdout => joined_player(text)
+                ConsoleStream::Stdout if text.contains(" joined the game") => joined_player(text)
                     .map(|name| (format!("{name} зашёл на сервер"), format!("Сервер «{server_name}»"))),
                 ConsoleStream::System if text.starts_with("Автобэкап мира готов") => {
                     Some((format!("Бэкап «{server_name}» готов"), text.to_string()))
@@ -42,13 +42,16 @@ pub fn message(event: &Event, server_name: &str) -> Option<(String, String)> {
     }
 }
 
-/// `[12:00:00 INFO]: Steve joined the game` → `Steve`.
-pub fn joined_player(line: &str) -> Option<&str> {
-    let before = line.strip_suffix(" joined the game")?;
-    // После префикса лога (`...]: `) должен стоять ровно один ник: в чате было бы `<Bob> ...`.
-    let name = before.rsplit_once("]: ").map_or(before, |(_, rest)| rest).trim();
+/// `[12:00:00 INFO]: Steve joined the game` → `Steve`. Paper 26.x пишет ещё и
+/// `System chat: ` перед сообщением.
+pub fn joined_player(line: &str) -> Option<String> {
+    let line = strip_ansi(line);
+    // Сразу после заголовка лога должен стоять ровно один ник: в чате было бы `<Bob> ...`.
+    let message = log_message(line.trim_end());
+    let message = message.strip_prefix("System chat: ").unwrap_or(message);
+    let name = message.strip_suffix(" joined the game")?.trim();
     let valid = !name.is_empty() && name.len() <= 16 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-    valid.then_some(name)
+    valid.then(|| name.to_string())
 }
 
 /// Показывает уведомление, если включены уведомления и окно не в фокусе.
@@ -91,8 +94,11 @@ mod tests {
 
     #[test]
     fn player_names() {
-        assert_eq!(joined_player("[12:00:00 INFO]: Steve joined the game"), Some("Steve"));
-        assert_eq!(joined_player("[12:00:00] [Server thread/INFO]: Alex_2 joined the game"), Some("Alex_2"));
+        let name = |line: &str| joined_player(line).unwrap_or_default();
+        assert_eq!(name("[12:00:00 INFO]: Steve joined the game"), "Steve");
+        assert_eq!(name("[12:00:00] [Server thread/INFO]: Alex_2 joined the game"), "Alex_2");
+        assert_eq!(name("[12:00:00] [Server thread/INFO]: System chat: Alex_2 joined the game\u{1b}[0m"), "Alex_2");
+        assert_eq!(name("[12:00:00] [Server thread/INFO]: <Bob> ]: Steve joined the game"), "", "подделка в чате");
         assert_eq!(joined_player("<Bob> who joined the game"), None, "чат, а не вход");
         assert_eq!(joined_player("Steve left the game"), None);
     }

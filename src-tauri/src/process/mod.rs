@@ -124,8 +124,51 @@ pub fn hint_for_line(line: &str) -> Option<&'static str> {
     }
 }
 
-/// Аргументы `java` для запуска сервера.
-pub fn build_args(meta: &ServerMeta, jar: &str) -> Vec<String> {
+/// Убирает цвета ANSI (`ESC[…m`): Paper красит лог.
+pub fn strip_ansi(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' && chars.peek() == Some(&'[') {
+            chars.next();
+            // Параметры и завершающая буква.
+            for c in chars.by_ref() {
+                if c.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Само сообщение без заголовка лога. Заголовок разбирается слева направо, так
+/// что текст из чата (`<Bob> ]: …`) за него не сойдёт. Форматы:
+/// `[12:00:00 INFO]: …` (Paper), `[12:00:00] [Server thread/INFO]: …` (Vanilla),
+/// `[…] […] [logger/]: …` (Forge, NeoForge), `[…] [… /INFO] (Minecraft) …` (Fabric).
+pub fn log_message(line: &str) -> &str {
+    let mut rest = line;
+    while rest.starts_with('[') {
+        let Some(end) = rest.find(']') else { return line };
+        let after = &rest[end + 1..];
+        if let Some(message) = after.strip_prefix(": ") {
+            return message;
+        }
+        let Some(next) = after.strip_prefix(' ') else { return line };
+        rest = next;
+    }
+    if rest.len() < line.len() && rest.starts_with('(') {
+        if let Some(end) = rest.find(") ") {
+            return &rest[end + 2..];
+        }
+    }
+    rest
+}
+
+/// Аргументы `java` для запуска сервера. `java_major` — версия Java, на которой он пойдёт.
+pub fn build_args(meta: &ServerMeta, jar: &str, java_major: u32) -> Vec<String> {
     let mut args = vec![
         format!("-Xms{}M", meta.memory_mb),
         format!("-Xmx{}M", meta.memory_mb),
@@ -140,12 +183,15 @@ pub fn build_args(meta: &ServerMeta, jar: &str) -> Vec<String> {
             "-Dstderr.encoding=UTF-8",
             "-Dsun.stdout.encoding=UTF-8",
             "-Dsun.stderr.encoding=UTF-8",
-            // Лог сборок мусора: по нему Hearth видит, сколько памяти миру
-            // реально нужно (график на вкладке «Мониторинг»).
-            "-Xlog:gc:file=hearth-gc.log:uptime",
         ]
         .map(String::from),
     );
+    // Лог сборок мусора: по нему Hearth видит, сколько памяти миру реально
+    // нужно (график на вкладке «Мониторинг»). Java 8 (Minecraft до 1.16.5)
+    // такого флага не знает и с ним не запускается.
+    if java_major >= 9 {
+        args.push("-Xlog:gc:file=hearth-gc.log:uptime".into());
+    }
     if meta.loader.is_paper_like() {
         // Цвета в консоли без настоящего терминала.
         args.push("-Dterminal.jline=false".into());
@@ -185,6 +231,24 @@ mod tests {
             "[12:00:01] [Server thread/INFO]: Done (3.512s)! For help, type \"help\""
         ));
         assert!(!is_ready_line("[12:00:01] [Server thread/INFO]: Preparing spawn area: 50%"));
+    }
+
+    #[test]
+    fn log_message_formats() {
+        let cases = [
+            ("[12:00:00 INFO]: Steve joined the game", "Steve joined the game"),
+            ("[12:00:00] [Server thread/INFO]: Steve joined the game", "Steve joined the game"),
+            ("[12дек.2026 19:50:30.580] [Server thread/INFO] [net.minecraft.server.MinecraftServer/]: Stopping server", "Stopping server"),
+            ("[12:00:00] [Server thread/INFO] (Minecraft) Steve joined the game", "Steve joined the game"),
+            ("[12:00:00] [Server thread/INFO]: <Bob> ]: Steve joined the game", "<Bob> ]: Steve joined the game"),
+            ("[12:00:00] [Server thread/INFO] (Minecraft) <Bob> ]: x", "<Bob> ]: x"),
+            ("Просто строка", "Просто строка"),
+            ("[не закрыта", "[не закрыта"),
+        ];
+        for (line, want) in cases {
+            assert_eq!(log_message(line), want, "{line}");
+        }
+        assert_eq!(strip_ansi("\u{1b}[38;5;3m[INFO]\u{1b}[m: Привет\u{1b}[0m"), "[INFO]: Привет");
     }
 
     #[test]

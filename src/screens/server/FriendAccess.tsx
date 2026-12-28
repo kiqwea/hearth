@@ -2,6 +2,7 @@
 // сам пробует прямое подключение (порт на роутере), иначе playit.gg. Вмешательство
 // нужно, только если playit ещё не подключён: войти в аккаунт может лишь пользователь.
 
+import { useEffect, useState } from "react";
 import { Copy, ExternalLink, Globe } from "lucide-react";
 
 import type { ServerSummary } from "../../bindings/ServerSummary";
@@ -123,8 +124,11 @@ export function FriendAccess({ server }: { server: ServerSummary }) {
     // Доступ ещё не настроен: Hearth делает это сам при запуске сервера.
     const direct = server.direct;
     const failed = direct?.state === "failed";
-    if (busy || (failed && linked && isActive(status))) {
+    if (busy) {
       body = <Progress text={t.access.enabling} />;
+    } else if (failed && linked && isActive(status)) {
+      // Обычно адрес создаёт ядро, но если у него не вышло, нужна кнопка.
+      body = <Waiting key="enabling" text={t.access.enabling} onRetry={() => void connect(meta.id, { skipDirect: true })} />;
     } else if (!isActive(status)) {
       body = <span className="text-soft leading-relaxed">{t.access.autoStopped}</span>;
     } else if (failed) {
@@ -136,7 +140,7 @@ export function FriendAccess({ server }: { server: ServerSummary }) {
         </div>
       );
     } else {
-      body = <Progress text={t.access.autoSetting} />;
+      body = <Waiting key="auto" text={t.access.autoSetting} onRetry={() => void connect(meta.id)} />;
     }
   } else {
     const missing = playit?.synced && !info;
@@ -234,6 +238,24 @@ function Progress({ text }: { text: string }) {
       <Spinner className="!w-4 !h-4 !border-2" />
       {text}
     </span>
+  );
+}
+
+/** Ждём, пока Hearth сам всё настроит; если долго ничего не меняется — кнопка «Повторить». */
+function Waiting({ text, onRetry }: { text: string; onRetry: () => void }) {
+  const [long, setLong] = useState(false);
+  useEffect(() => {
+    const timer = setTimeout(() => setLong(true), 45_000);
+    return () => clearTimeout(timer);
+  }, []);
+  if (!long) return <Progress text={text} />;
+  return (
+    <div className="flex flex-wrap items-center gap-3">
+      <span className="text-soft">{t.access.notReady}</span>
+      <Button size="sm" variant="secondary" onClick={onRetry}>
+        {t.actions.retry}
+      </Button>
+    </div>
   );
 }
 

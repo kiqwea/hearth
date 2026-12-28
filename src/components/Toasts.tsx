@@ -1,3 +1,4 @@
+import { useEffect, useRef } from "react";
 import { CircleCheck, Info, TriangleExclamationPoint, X } from "lucide-react";
 
 import { t } from "../i18n";
@@ -6,8 +7,23 @@ import { useHearth } from "../lib/store";
 export function Toasts() {
   const toasts = useHearth((s) => s.toasts);
   const dismiss = useHearth((s) => s.dismissToast);
+  const ref = useRef<HTMLDivElement>(null);
+  // Окна открываются поверх всей страницы: чтобы сообщение было видно и над ними,
+  // оно тоже показывается в верхнем слое (и поднимается с каждым новым).
+  const newest = toasts.length ? toasts[toasts.length - 1].id : null;
+  useEffect(() => {
+    const el = ref.current;
+    if (!el?.showPopover) return;
+    if (el.matches(":popover-open")) el.hidePopover();
+    if (newest !== null) el.showPopover();
+  }, [newest]);
   return (
-    <div aria-live="polite" className="fixed bottom-5 right-5 z-50 flex flex-col gap-2 w-[min(420px,calc(100%-40px))]">
+    <div
+      ref={ref}
+      popover="manual"
+      aria-live="polite"
+      className={`fixed inset-auto bottom-5 right-5 m-0 p-0 border-0 bg-transparent overflow-visible z-50 flex-col gap-2 w-[min(420px,calc(100%-40px))] ${toasts.length ? "flex" : "hidden"}`}
+    >
       {toasts.map((toast) => {
         const Icon = toast.kind === "error" ? TriangleExclamationPoint : toast.kind === "success" ? CircleCheck : Info;
         const tone =

@@ -16,6 +16,7 @@ import { api, errorMessage, openExternal } from "../../lib/api";
 import { formatSize, isActive, isModded, isPaperLike } from "../../lib/format";
 import { useHearth } from "../../lib/store";
 import { FriendPack } from "./FriendPack";
+import { PackSyncCard, usePackDiff } from "./PackSync";
 import { PregenCard, PresetCard } from "./ServerBoost";
 
 /** Chunky на Modrinth: нужен для предгенерации мира. */
@@ -38,6 +39,8 @@ export function ModsTab({ server }: { server: ServerSummary }) {
   const [list, setList] = useState<ModList | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [removeAsk, setRemoveAsk] = useState<InstalledMod | null>(null);
+  /** Обновление модов у сервера из сборки лаунчера: сначала предупреждаем. */
+  const [updateAsk, setUpdateAsk] = useState<null | { project: string | null }>(null);
 
   const load = useCallback(async () => {
     try {
@@ -51,18 +54,29 @@ export function ModsTab({ server }: { server: ServerSummary }) {
     void load();
   }, [load]);
 
+  const modsKey = list?.items.map((m) => m.file).join("|") ?? "";
+  const { diff, reload: reloadDiff } = usePackDiff(server, modsKey);
+
+  function requestUpdate(project: string | null) {
+    if (diff && !diff.otherGame) setUpdateAsk({ project });
+    else if (project) void install(project);
+    else void updateAll();
+  }
+
   const installedProjects = new Set(list?.items.map((m) => m.projectId).filter(Boolean));
   const updates = list?.items.filter((m) => m.update) ?? [];
 
   async function install(project: string) {
+    if (busy !== null) return;
     setBusy(project);
     try {
       const files = await api.installMod(meta.id, project);
       toast("success", active ? `${t.mods.installedOk(files)}. ${t.mods.restartToApply}` : t.mods.installedOk(files));
-      await load();
     } catch (e) {
       toastError(e);
     } finally {
+      // И после ошибки: часть файлов могла встать.
+      await load();
       setBusy(null);
     }
   }
@@ -72,10 +86,10 @@ export function ModsTab({ server }: { server: ServerSummary }) {
     try {
       const files = await api.updateMods(meta.id);
       toast("success", t.mods.updated(files.length));
-      await load();
     } catch (e) {
       toastError(e);
     } finally {
+      await load();
       setBusy(null);
     }
   }
@@ -101,6 +115,19 @@ export function ModsTab({ server }: { server: ServerSummary }) {
     <div className="flex flex-col gap-[18px] max-w-[860px]">
       {active && <p className="m-0 px-4 py-3 rounded-xl bg-accent-soft text-accent-text">{t.mods.runningHint}</p>}
 
+      {diff && (
+        <PackSyncCard
+          server={server}
+          diff={diff}
+          mods={list?.items ?? []}
+          disabled={busy !== null}
+          onSynced={() => {
+            void load();
+            reloadDiff();
+          }}
+        />
+      )}
+
       <Card label={plugins ? t.mods.installedPlugins : t.mods.installedMods} className="px-5 py-1.5">
         <div className="flex flex-wrap items-center gap-3 mt-3.5 mb-1">
           <h2 className="m-0 text-base font-semibold">
@@ -112,7 +139,7 @@ export function ModsTab({ server }: { server: ServerSummary }) {
             <FolderOpen size={17} aria-hidden="true" />
           </IconButton>
           {updates.length > 0 && (
-            <Button size="sm" variant="primary" className="!h-10" disabled={active || busy !== null} onClick={() => void updateAll()}>
+            <Button size="sm" variant="primary" className="!h-10" disabled={active || busy !== null} onClick={() => requestUpdate(null)}>
               {busy === "update-all" ? <Spinner className="!w-4 !h-4 !border-2" /> : null}
               {t.mods.updateAll(updates.length)}
             </Button>
@@ -155,7 +182,7 @@ export function ModsTab({ server }: { server: ServerSummary }) {
                 </span>
                 <span className="flex flex-wrap items-center gap-1.5">
                   {m.update && m.projectId && (
-                    <Button size="sm" variant="ghost" disabled={active || busy !== null} onClick={() => void install(m.projectId!)}>
+                    <Button size="sm" variant="ghost" disabled={active || busy !== null} onClick={() => requestUpdate(m.projectId!)}>
                       {busy === m.projectId ? <Spinner className="!w-4 !h-4 !border-2" /> : null}
                       {t.mods.update}
                     </Button>
@@ -176,13 +203,14 @@ export function ModsTab({ server }: { server: ServerSummary }) {
       </Card>
 
       {isModded(meta.loader) && list && (
-        <FriendPack server={server} modsKey={list.items.map((m) => m.file).join("|")} />
+        <FriendPack server={server} modsKey={modsKey} />
       )}
       <PresetCard server={server} onApplied={() => void load()} />
       <PregenCard
         server={server}
         chunkyInstalled={list?.items.some((m) => m.projectId === CHUNKY) ?? false}
         installing={busy === CHUNKY}
+        installDisabled={busy !== null}
         onInstallChunky={() => void install(CHUNKY)}
       />
 
@@ -213,6 +241,32 @@ export function ModsTab({ server }: { server: ServerSummary }) {
         }
       >
         <p className="m-0">{t.mods.removeText}</p>
+      </Dialog>
+
+      <Dialog
+        open={updateAsk !== null}
+        onClose={() => setUpdateAsk(null)}
+        title={t.packSync.updateTitle}
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setUpdateAsk(null)}>
+              {t.actions.cancel}
+            </Button>
+            <Button
+              variant="secondary"
+              onClick={() => {
+                const project = updateAsk?.project;
+                setUpdateAsk(null);
+                if (project) void install(project);
+                else void updateAll();
+              }}
+            >
+              {t.packSync.updateAnyway}
+            </Button>
+          </>
+        }
+      >
+        <p className="m-0">{t.packSync.updateText(diff?.instance ?? "")}</p>
       </Dialog>
     </div>
   );
@@ -268,13 +322,15 @@ function Catalog({
 
   async function more() {
     if (!hits) return;
+    const request = requestRef.current;
     setLoadingMore(true);
     try {
       const r = await api.searchMods(serverId, query, hits.length);
+      if (request !== requestRef.current) return; // уже ищут другое
       setHits([...hits, ...r.hits.filter((h) => !hits.some((x) => x.projectId === h.projectId))]);
       setTotal(r.total);
     } catch (e) {
-      setError(errorMessage(e));
+      if (request === requestRef.current) setError(errorMessage(e));
     } finally {
       setLoadingMore(false);
     }

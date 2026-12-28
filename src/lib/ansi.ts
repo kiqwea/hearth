@@ -53,6 +53,9 @@ export function parseAnsi(input: string): Segment[] {
       } else if (c === 38 && codes[i + 1] === 2) {
         color = `rgb(${codes[i + 2]}, ${codes[i + 3]}, ${codes[i + 4]})`;
         i += 4;
+      } else if (c === 48) {
+        // Фон не рисуем, но его параметры — не отдельные цвета.
+        i += codes[i + 1] === 5 ? 2 : codes[i + 1] === 2 ? 4 : 0;
       }
     }
   }

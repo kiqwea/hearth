@@ -147,8 +147,8 @@ pub struct PregenStatus {
 pub fn parse_progress(reply: &str) -> PregenStatus {
     let text = reply.trim();
     let percent = text.find('%').and_then(|end| {
-        let start = text[..end].rfind(|c: char| !(c.is_ascii_digit() || c == '.' || c == ',')).map_or(0, |i| i + 1);
-        text[start..end].replace(',', ".").parse::<f32>().ok()
+        let number = text[..end].trim_end_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ',');
+        text[number.len()..end].replace(',', ".").parse::<f32>().ok()
     });
     let eta = text.find("ETA:").map(|i| {
         text[i + 4..]

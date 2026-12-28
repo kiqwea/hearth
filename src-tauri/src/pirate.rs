@@ -218,9 +218,10 @@ pub(crate) async fn install_project(
             None => tracing::warn!("Зависимость {dep} для {title} не найдена под {game_version}"),
         }
     }
-    remove_old_copies(folder, project, &file.filename);
     http.download(&file.url, &folder.join(&file.filename), file.checksum.as_ref(), |_, _| {})
         .await?;
+    // Только теперь: если скачать не вышло, прежняя версия остаётся работать.
+    remove_old_copies(folder, project, &file.filename);
     Ok(Some(file.filename))
 }
 
@@ -254,7 +255,7 @@ fn remove_old_copies(folder: &Path, project: &str, keep: &str) {
         _ => return,
     };
     for name in jar_names(folder) {
-        if name != keep && name.to_lowercase().starts_with(prefix) {
+        if !name.eq_ignore_ascii_case(keep) && name.to_lowercase().starts_with(prefix) {
             let _ = std::fs::remove_file(folder.join(&name));
         }
     }
@@ -285,8 +286,8 @@ pub fn authme_russian(game_dir: &Path) -> bool {
             line.to_string()
         })
         .collect();
-    if changed {
-        let _ = std::fs::write(&path, out.join("\n") + "\n");
+    if changed && std::fs::write(&path, out.join("\n") + "\n").is_err() {
+        return false; // попробуем при следующем запуске
     }
     changed
 }

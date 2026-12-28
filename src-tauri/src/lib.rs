@@ -18,6 +18,7 @@ pub mod mods;
 pub mod modsort;
 pub mod modrinth;
 pub mod net;
+pub mod packsync;
 pub mod paths;
 pub mod pirate;
 pub mod presets;

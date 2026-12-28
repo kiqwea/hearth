@@ -212,9 +212,16 @@ impl JavaManager {
             image: asset.binary.image_type.clone(),
         };
         let zip_for_task = zip_path.clone();
-        tokio::task::spawn_blocking(move || extract_jre(&zip_for_task, &root, &meta)).await??;
+        let extracted = tokio::task::spawn_blocking(move || {
+            let result = extract_jre(&zip_for_task, &root, &meta);
+            if result.is_err() {
+                let _ = std::fs::remove_dir_all(root.join(format!(".tmp-{}", meta.major)));
+            }
+            result
+        })
+        .await;
         let _ = tokio::fs::remove_file(&zip_path).await;
-        Ok(())
+        extracted?
     }
 }
 

@@ -4,6 +4,7 @@ import { Info, TriangleExclamationPoint } from "lucide-react";
 import type { ServerSummary } from "../../bindings/ServerSummary";
 import { ConsolePanel } from "../../components/ConsolePanel";
 import { FriendAccess } from "./FriendAccess";
+import { PackSyncBanner } from "./PackSync";
 import { Card } from "../../components/ui";
 import { t } from "../../i18n";
 import { formatGb, formatUptime, loaderName } from "../../lib/format";
@@ -66,6 +67,8 @@ export function Overview({ server }: { server: ServerSummary }) {
           </button>
         </Banner>
       )}
+
+      {meta.launcherInstance && <PackSyncBanner server={server} />}
 
       <section aria-label="Сводка" className="grid gap-3.5 grid-cols-[repeat(auto-fit,minmax(180px,1fr))]">
         {tiles.map((tile) => (

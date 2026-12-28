@@ -37,7 +37,7 @@ export default function App() {
           </div>
         )}
         {view.kind === "welcome" && <Welcome />}
-        {view.kind === "wizard" && <Wizard />}
+        {view.kind === "wizard" && <Wizard key={view.run ?? 0} />}
         {view.kind === "server" && <ServerView key={view.id} id={view.id} tab={view.tab} />}
       </main>
       <AppSettingsDialog />

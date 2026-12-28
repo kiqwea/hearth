@@ -171,7 +171,7 @@ async fn scan_async(folder: &Path) -> Result<Vec<(String, String, u64)>> {
 
 /// Название по имени файла, если Modrinth о нём не знает: `worldedit-7.3.jar` → `worldedit-7.3`.
 fn title_from_file(file: &str) -> String {
-    file.strip_suffix(".jar").or_else(|| file.strip_suffix(".JAR")).unwrap_or(file).to_string()
+    if file.to_ascii_lowercase().ends_with(".jar") { file[..file.len() - 4].to_string() } else { file.to_string() }
 }
 
 /// Что лежит в папке сервера, с названиями, иконками и доступными обновлениями.
@@ -292,7 +292,8 @@ pub async fn install(
     // Какие проекты уже стоят и в каких файлах.
     let files = scan_async(&folder).await?;
     let hashes: Vec<String> = files.iter().map(|(_, h, _)| h.clone()).collect();
-    let known = modrinth::versions_by_hash(http, &hashes).await.unwrap_or_default();
+    // Без ответа Modrinth не видно, что уже стоит: рядом со старой версией легла бы вторая.
+    let known = modrinth::versions_by_hash(http, &hashes).await?;
     let mut present: HashMap<String, (String, String)> = HashMap::new(); // проект → (файл, версия)
     for (file, hash, _) in &files {
         if let Some(v) = known.get(hash) {
@@ -302,8 +303,9 @@ pub async fn install(
 
     let mut installed = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    let mut queue: Vec<(String, usize)> = vec![(project.to_string(), 0)];
-    while let Some((id, depth)) = queue.pop() {
+    // Очередь, а не стек: зависимость разбирается на самой малой своей глубине.
+    let mut queue: std::collections::VecDeque<(String, usize)> = [(project.to_string(), 0)].into();
+    while let Some((id, depth)) = queue.pop_front() {
         if !seen.insert(id.clone()) {
             continue;
         }
@@ -329,10 +331,14 @@ pub async fn install(
             let dest = folder.join(safe_file_name(&file.filename)?);
             http.download(&file.url, &dest, file.checksum.as_ref(), |_, _| {}).await?;
             let replaced = existing.map(|(old, _)| old).filter(|old| *old != file.filename);
-            if let Some(old) = &replaced
+            // Имена отличаются только регистром — в Windows и macOS это один и тот же файл: он уже новый.
+            if let Some(old) = replaced.as_ref().filter(|old| !old.eq_ignore_ascii_case(&file.filename))
                 && let Err(e) = tokio::fs::remove_file(folder.join(old)).await
+                && e.kind() != std::io::ErrorKind::NotFound
             {
-                tracing::warn!("Не удалось удалить старую версию {old}: {e}");
+                // Две версии одного мода сервер не запустит: оставляем старую.
+                let _ = tokio::fs::remove_file(&dest).await;
+                return Err(Error::other(format!("Не удалось заменить {old}: файл занят другой программой ({e})")));
             }
             present.insert(file.project_id.clone(), (file.filename.clone(), file.version_id.clone()));
             installed.push(InstalledFile { project_id: file.project_id.clone(), file: file.filename.clone(), replaced });
@@ -340,7 +346,7 @@ pub async fn install(
         if depth < MAX_DEPTH {
             for dep in &file.required {
                 if !present.contains_key(dep) {
-                    queue.push((dep.clone(), depth + 1));
+                    queue.push_back((dep.clone(), depth + 1));
                 }
             }
         }

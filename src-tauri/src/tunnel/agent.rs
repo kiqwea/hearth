@@ -112,12 +112,11 @@ pub async fn ensure_binary(http: &Http, dir: &Path) -> Result<PathBuf> {
     let tag = sanitize_tag(&release.tag_name)
         .ok_or_else(|| Error::other("Неожиданное имя версии агента playit"))?;
     let path = dir.join(format!("{FILE_PREFIX}{tag}.exe"));
-    if path.is_file() {
-        return Ok(path);
+    if !path.is_file() {
+        tracing::info!("Скачиваю агент playit {tag}");
+        http.download(&asset.browser_download_url, &path, parse_digest(asset.digest.as_deref()).as_ref(), |_, _| {})
+            .await?;
     }
-    tracing::info!("Скачиваю агент playit {tag}");
-    http.download(&asset.browser_download_url, &path, parse_digest(asset.digest.as_deref()).as_ref(), |_, _| {})
-        .await?;
     // Старые версии больше не нужны. Если какая-то сейчас запущена, удалится в следующий раз.
     for (old_tag, old_path) in local {
         if old_tag != tag {

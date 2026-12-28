@@ -42,6 +42,7 @@ use crate::fromlauncher::{self, CreateFromInstanceRequest};
 use crate::launcher::{self, LauncherInstance};
 use crate::modsort::{self, ModSort};
 use crate::mods::{self, ModList, ModSearch};
+use crate::packsync::{self, PackDiff, PackJar, PackSyncResult};
 use crate::pirate;
 use crate::skins;
 use crate::trialrun::{self, TrialMod, TrialReason, TrialReport};
@@ -111,6 +112,23 @@ struct RunningServer {
     is_paper: bool,
     /// Выключить, если никого нет столько минут (0 — не выключать). Меняется из настроек на ходу.
     auto_stop_minutes: AtomicU32,
+    /// Раз в сколько минут делать автобэкап. Тоже меняется на ходу.
+    backup_every_minutes: AtomicU32,
+    /// Автобэкап не удался: попробовать ещё раз скоро, а не через весь срок.
+    backup_failed: AtomicBool,
+    /// Сервер записал отчёт о падении.
+    crash_report: AtomicBool,
+    /// После падения сервер сохранил мир: ждать от процесса больше нечего.
+    saved_after_crash: AtomicBool,
+}
+
+impl RunningServer {
+    /// Завершает процесс, не дожидаясь его.
+    fn terminate(&self) {
+        if let Some(tx) = self.kill_tx.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            let _ = tx.send(());
+        }
+    }
 }
 
 #[derive(Default)]
@@ -130,6 +148,11 @@ struct Inner {
     trials: HashSet<String>,
     /// Пользователь остановил сервер во время пробного запуска: больше не пробовать.
     trial_cancel: HashSet<String>,
+    /// Порты серверов, которые сейчас запускаются (в `running` они ещё не попали).
+    starting_ports: HashMap<String, u16>,
+    /// Операции, которые нельзя обрывать на середине: замена мира, обновление
+    /// сервера, перенос игроков. Выход из Hearth их дожидается.
+    critical: HashSet<String>,
 }
 
 /// Сколько замеров хранить для графиков: час при замере раз в 5 секунд.
@@ -185,6 +208,8 @@ pub struct ServerManager {
     mod_ops: tokio::sync::Mutex<()>,
     /// Процесс-сторож: сохранит миры, если Hearth упадёт (см. `crate::watchdog`).
     watchdog: std::sync::OnceLock<Watchdog>,
+    /// Hearth закрывается: новых операций не начинать.
+    closing: AtomicBool,
 }
 
 /// Снимает отметку «занят», когда операция закончилась (в том числе с ошибкой).
@@ -195,7 +220,10 @@ struct BusyGuard<'a> {
 
 impl Drop for BusyGuard<'_> {
     fn drop(&mut self) {
-        self.manager.lock().busy.remove(&self.id);
+        let mut inner = self.manager.lock();
+        inner.busy.remove(&self.id);
+        inner.critical.remove(&self.id);
+        inner.starting_ports.remove(&self.id);
     }
 }
 
@@ -249,6 +277,14 @@ impl Drop for TrialGuard<'_> {
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(120);
 /// Первый автобэкап — не раньше, чем через столько после запуска.
 const FIRST_AUTO_BACKUP: Duration = Duration::from_secs(10 * 60);
+/// Автобэкап не удался — следующая попытка через столько.
+const RETRY_AUTO_BACKUP: Duration = Duration::from_secs(5 * 60);
+/// Остановка сервера ждёт конца копирования мира не дольше этого.
+const BACKUP_WAIT: Duration = Duration::from_secs(10 * 60);
+/// Сервер упал и сохранил мир, но процесс не закрылся: через столько завершаем его сами.
+const CRASH_LINGER: Duration = Duration::from_secs(30);
+/// То же, если о сохранении мира сервер так и не написал.
+const CRASH_LINGER_MAX: Duration = Duration::from_secs(5 * 60);
 
 /// «15 мин», «2 ч».
 fn minutes_text(m: u32) -> String {
@@ -256,13 +292,24 @@ fn minutes_text(m: u32) -> String {
 }
 
 /// Имя папки мира из server.properties.
-fn level_name(store: &ServerStore, id: &str) -> String {
-    store
-        .read_properties(id)
-        .ok()
-        .and_then(|p| p.get("level-name").map(|s| s.trim().to_string()))
+fn level_name(store: &ServerStore, id: &str) -> Result<String> {
+    let name = store
+        .read_properties(id)?
+        .get("level-name")
+        .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "world".into())
+        .unwrap_or_else(|| "world".into());
+    servers::validate_level_name(&name)?;
+    Ok(name)
+}
+
+/// Новее ли сборка `new`, чем `current`: числа в них сравниваются по порядку
+/// (`47.4.28` > `47.4.0`, `261` > `260`).
+fn is_newer_build(new: &str, current: &str) -> bool {
+    let numbers = |s: &str| -> Vec<u64> {
+        s.split(|c: char| !c.is_ascii_digit()).filter(|p| !p.is_empty()).filter_map(|p| p.parse().ok()).collect()
+    };
+    numbers(new) > numbers(current)
 }
 
 impl ServerManager {
@@ -311,6 +358,7 @@ impl ServerManager {
             minute_ms: AtomicU64::new(60_000),
             mod_ops: tokio::sync::Mutex::new(()),
             watchdog: std::sync::OnceLock::new(),
+            closing: AtomicBool::new(false),
         })
     }
 
@@ -372,7 +420,7 @@ impl ServerManager {
     pub fn set_servers_dir(&self, dir: PathBuf) -> Result<()> {
         {
             let inner = self.lock();
-            if !inner.running.is_empty() || !inner.busy.is_empty() {
+            if !inner.running.is_empty() || !inner.busy.is_empty() || !inner.backing_up.is_empty() || !inner.trials.is_empty() {
                 return Err(Error::invalid(
                     "Остановите все серверы, прежде чем менять папку серверов",
                 ));
@@ -386,7 +434,17 @@ impl ServerManager {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// Как `begin_busy`, но обрывать операцию нельзя: выход из Hearth её дождётся.
+    fn begin_critical(&self, id: &str) -> Result<BusyGuard<'_>> {
+        let guard = self.begin_busy(id)?;
+        self.lock().critical.insert(id.to_string());
+        Ok(guard)
+    }
+
     fn begin_busy(&self, id: &str) -> Result<BusyGuard<'_>> {
+        if self.closing.load(Ordering::SeqCst) {
+            return Err(Error::invalid("Hearth закрывается"));
+        }
         let mut inner = self.lock();
         if inner.running.contains_key(id) {
             return Err(Error::AlreadyRunning);
@@ -431,6 +489,30 @@ impl ServerManager {
 
     pub fn has_running(&self) -> bool {
         !self.lock().running.is_empty()
+    }
+
+    /// Идёт операция, которую нельзя обрывать: копия мира, его замена, обновление сервера.
+    pub fn has_critical(&self) -> bool {
+        let inner = self.lock();
+        !inner.critical.is_empty() || !inner.backing_up.is_empty()
+    }
+
+    /// Ждёт конца таких операций, но не дольше `timeout`.
+    pub async fn wait_critical(&self, timeout: Duration) {
+        let started = Instant::now();
+        while self.has_critical() && started.elapsed() < timeout {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    /// Hearth закрывается: новые запуски, установки и другие операции отклоняются.
+    pub fn begin_shutdown(&self) {
+        self.closing.store(true, Ordering::SeqCst);
+    }
+
+    /// Снимает пробросы портов на роутере перед выходом.
+    pub async fn close_ports(&self) {
+        self.direct.shutdown(Duration::from_secs(6)).await;
     }
 
     pub fn status(&self, id: &str) -> ServerStatus {
@@ -529,7 +611,14 @@ impl ServerManager {
     /// выбранные моды и настройки модов скопированы. Установка — как обычно.
     pub async fn create_from_instance(&self, req: CreateFromInstanceRequest) -> Result<ServerMeta> {
         let instance = req.instance_id.clone();
-        let (meta, report) = fromlauncher::create(&self.store(), &Self::launcher_root()?, req).await?;
+        let root = Self::launcher_root()?;
+        let (meta, report) = fromlauncher::create(&self.store(), &root, req).await?;
+        // Запоминаем, какие моды были в сборке: потом будет видно, что добавили и убрали.
+        let mods_dir = launcher::instance_dir(&root, &instance)?.join("mods");
+        let jars = tokio::task::spawn_blocking(move || packsync::scan(&mods_dir)).await?;
+        if let Err(e) = packsync::write_baseline(&self.store().server_root(&meta.id), &jars).await {
+            tracing::warn!("Сервер {}: список модов сборки не записан: {e}", meta.id);
+        }
         tracing::info!(
             "Сервер {} из сборки {instance}: модов {}, файлов настроек {}, {} МБ",
             meta.id,
@@ -541,27 +630,34 @@ impl ServerManager {
     }
 
     pub async fn update(&self, id: &str, patch: ServerPatch) -> Result<ServerMeta> {
-        let store = self.store();
-        let mut meta = store.load(id)?;
-        if let Some(name) = patch.name {
-            meta.name = servers::validate_name(&name)?;
-        }
-        if let Some(mb) = patch.memory_mb {
-            meta.memory_mb = servers::validate_memory(mb)?;
-        }
-        if let Some(auto) = patch.auto_backup {
-            meta.auto_backup = auto.validate()?;
-        }
-        if let Some(start) = patch.start_with_app {
-            meta.start_with_app = start;
-        }
-        if let Some(minutes) = patch.auto_stop_minutes {
-            meta.auto_stop_minutes = servers::validate_auto_stop(minutes)?;
-        }
-        store.save(&meta).await?;
-        // Автовыключение работает сразу, без перезапуска.
+        let name = patch.name.map(|n| servers::validate_name(&n)).transpose()?;
+        let memory_mb = patch.memory_mb.map(servers::validate_memory).transpose()?;
+        let auto_backup = patch.auto_backup.map(|a| a.validate()).transpose()?;
+        let auto_stop = patch.auto_stop_minutes.map(servers::validate_auto_stop).transpose()?;
+        let meta = self
+            .store()
+            .modify(id, |meta| {
+                if let Some(name) = name {
+                    meta.name = name;
+                }
+                if let Some(mb) = memory_mb {
+                    meta.memory_mb = mb;
+                }
+                if let Some(auto) = auto_backup {
+                    meta.auto_backup = auto;
+                }
+                if let Some(start) = patch.start_with_app {
+                    meta.start_with_app = start;
+                }
+                if let Some(minutes) = auto_stop {
+                    meta.auto_stop_minutes = minutes;
+                }
+            })
+            .await?;
+        // Автовыключение и расписание копий работают сразу, без перезапуска.
         if let Some(running) = self.running(id) {
             running.auto_stop_minutes.store(meta.auto_stop_minutes, Ordering::SeqCst);
+            running.backup_every_minutes.store(meta.auto_backup.every_minutes, Ordering::SeqCst);
         }
         Ok(meta)
     }
@@ -575,23 +671,38 @@ impl ServerManager {
     }
 
     /// Пока сервер работает, он постоянно дописывает мир. Чтобы копия была
-    /// целой: `save-off` → `save-all flush` → работа с файлами → `save-on`
-    /// (даже если работа не удалась).
+    /// целой: `save-off` → `save-all flush` → работа с файлами → `save-on`.
+    /// `save-on` отправляется всегда, даже если не дождались ответа на
+    /// `save-off`: подвисший сервер выполнит его позже, и мир перестал бы
+    /// сохраняться до перезапуска.
     async fn with_saving_paused<T>(
         running: &RunningServer,
         work: impl std::future::Future<Output = Result<T>>,
     ) -> Result<T> {
         let prefix = players::command_prefix(running.is_paper);
-        Self::rcon_command(running, &format!("{prefix}save-off")).await?;
         let result = async {
+            Self::rcon_command(running, &format!("{prefix}save-off")).await?;
             Self::rcon_long(running, &format!("{prefix}save-all flush"), FLUSH_TIMEOUT).await?;
             work.await
         }
         .await;
-        if let Err(e) = Self::rcon_command(running, &format!("{prefix}save-on")).await {
-            tracing::warn!("Не удалось вернуть автосохранение мира (save-on): {e}");
+        let save_on = format!("{prefix}save-on");
+        if let Err(e) = Self::rcon_long(running, &save_on, Duration::from_secs(30)).await {
+            // Служебный канал не ответил: та же команда через консоль, сервер прочитает её, когда отвиснет.
+            tracing::warn!("save-on через RCON не прошёл ({e}), отправляю через консоль");
+            if let Err(e) = write_line(running, &save_on).await {
+                tracing::warn!("Не удалось вернуть автосохранение мира (save-on): {e}");
+            }
         }
         result
+    }
+
+    /// Ждёт, пока закончится копия мира этого сервера.
+    async fn wait_backup(&self, id: &str) {
+        let started = Instant::now();
+        while self.backup_in_progress(id) && started.elapsed() < BACKUP_WAIT {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
     }
 
     /// Делает копию мира сейчас. Работает и на запущенном сервере.
@@ -600,20 +711,30 @@ impl ServerManager {
         let store = self.store();
         let meta = store.load(id)?;
         let game_dir = store.game_dir(id);
-        let level = level_name(&store, id);
+        let level = level_name(&store, id)?;
         let dir = store.backups_dir(id);
-        let path = match self.running(id) {
+        // Отметки держатся до конца функции: список копий обновится уже после уборки старых.
+        let (_busy, _backup, path);
+        match self.running(id) {
             Some(running) => {
                 if self.status(id) != ServerStatus::Running {
                     return Err(Error::invalid("Подождите, пока сервер запустится"));
                 }
-                let _backup = self.begin_backup(id)?;
-                Self::with_saving_paused(&running, backups::backup_world(&game_dir, &level, &dir, kind)).await?
+                _backup = self.begin_backup(id)?;
+                if running.stop_requested.load(Ordering::SeqCst) {
+                    return Err(Error::invalid("Сервер останавливается"));
+                }
+                path = Self::with_saving_paused(&running, backups::backup_world(&game_dir, &level, &dir, kind)).await?;
+                if let Some(path) = path.as_ref().filter(|_| *running.exited.borrow()) {
+                    // Остановили командой из игры: мир дописывался, пока его копировали.
+                    let _ = tokio::fs::remove_file(path).await;
+                    return Err(Error::invalid("Сервер остановился во время копирования мира"));
+                }
             }
             None => {
-                let _busy = self.begin_busy(id)?;
-                let _backup = self.begin_backup(id)?;
-                backups::backup_world(&game_dir, &level, &dir, kind).await?
+                _busy = self.begin_busy(id)?;
+                _backup = self.begin_backup(id)?;
+                path = backups::backup_world(&game_dir, &level, &dir, kind).await?;
             }
         };
         let Some(path) = path else { return Ok(None) };
@@ -650,7 +771,7 @@ impl ServerManager {
         let store = self.store();
         let meta = store.load(id)?;
         let game_dir = store.game_dir(id);
-        let level = level_name(&store, id);
+        let level = level_name(&store, id)?;
         let dest = std::path::Path::new(dest);
         let work = backups::export_world(&game_dir, &level, &meta.name, dest);
         match self.running(id) {
@@ -679,19 +800,49 @@ impl ServerManager {
     /// Возвращает эту страховочную копию.
     pub async fn restore_backup(&self, id: &str, file: &str) -> Result<Option<BackupInfo>> {
         self.ensure_stopped(id, "восстановить копию мира")?;
-        let _busy = self.begin_busy(id)?;
+        let _busy = self.begin_critical(id)?;
         let store = self.store();
-        store.load(id)?;
+        let meta = store.load(id)?;
         let dir = store.backups_dir(id);
         let source = backups::backup_path(&dir, file)?;
-        self.replace_world(&store, id, WorldSource::Zip(&source), BackupKind::BeforeRestore).await
+        let safety = self.replace_world(&store, id, WorldSource::Zip(&source), BackupKind::BeforeRestore).await?;
+        // Копия могла быть сделана до переключения пиратского режима: тогда вещи
+        // игроков лежат в ней под другими UUID.
+        if let Err(e) = self.fix_restored_players(&store, &meta).await {
+            tracing::warn!("Сервер {id}: UUID игроков в восстановленном мире не проверены: {e}");
+        }
+        Ok(safety)
+    }
+
+    /// Переносит файлы игроков в мире на UUID текущего режима (лицензия или пиратский).
+    async fn fix_restored_players(&self, store: &ServerStore, meta: &ServerMeta) -> Result<()> {
+        let game_dir = store.game_dir(&meta.id);
+        let offline_to_online = self.offline_to_online(&game_dir).await?;
+        let map: HashMap<Uuid, Uuid> = if meta.pirate_mode {
+            offline_to_online.into_iter().map(|(offline, online)| (online, offline)).collect()
+        } else {
+            offline_to_online
+        };
+        let world = game_dir.join(level_name(store, &meta.id)?);
+        let moved = tokio::task::spawn_blocking(move || pirate::migrate_player_files(&world, &map)).await?;
+        if moved > 0 {
+            tracing::info!("Сервер {}: в восстановленном мире перенесено игроков: {moved}", meta.id);
+        }
+        Ok(())
+    }
+
+    /// UUID известных серверу игроков: пиратский (из ника) → лицензионный.
+    async fn offline_to_online(&self, game_dir: &std::path::Path) -> Result<HashMap<Uuid, Uuid>> {
+        let names: Vec<String> = pirate::known_players(game_dir).into_iter().map(|(n, _)| n).collect();
+        let online = pirate::online_uuids(&self.http, &names).await?;
+        Ok(names.iter().filter_map(|n| Some((pirate::offline_uuid(n), *online.get(&n.to_lowercase())?))).collect())
     }
 
     /// Ставит на сервер мир из одиночной игры (папка с level.dat) или из zip.
     /// Текущий мир перед этим сохраняется в копию.
     pub async fn import_world(&self, id: &str, source: &str) -> Result<Option<BackupInfo>> {
         self.ensure_stopped(id, "заменить мир")?;
-        let _busy = self.begin_busy(id)?;
+        let _busy = self.begin_critical(id)?;
         let store = self.store();
         store.load(id)?;
         let path = std::path::Path::new(source);
@@ -714,7 +865,7 @@ impl ServerManager {
         kind: BackupKind,
     ) -> Result<Option<BackupInfo>> {
         let game_dir = store.game_dir(id);
-        let level = level_name(store, id);
+        let level = level_name(store, id)?;
         let dir = store.backups_dir(id);
         let safety = {
             let _backup = self.begin_backup(id)?;
@@ -804,6 +955,185 @@ impl ServerManager {
         }
     }
 
+    // ---- сверка со сборкой лаунчера ----
+
+    /// Чем моды сервера отличаются от сборки, из которой он сделан. `None` —
+    /// сервер не из сборки или её больше нет.
+    pub async fn pack_diff(&self, id: &str) -> Result<Option<PackDiff>> {
+        Ok(self.compute_pack_diff(id).await?.map(|(diff, _)| diff))
+    }
+
+    /// Разница и моды сборки (для сверки).
+    async fn compute_pack_diff(&self, id: &str) -> Result<Option<(PackDiff, Vec<PackJar>)>> {
+        let store = self.store();
+        let meta = store.load(id)?;
+        let Some(instance_id) = meta.launcher_instance.as_deref() else { return Ok(None) };
+        let found = Self::launcher_root().and_then(|root| {
+            Ok((launcher::instance(&root, instance_id)?, launcher::instance_dir(&root, instance_id)?))
+        });
+        let Ok((instance, dir)) = found else { return Ok(None) };
+        if !meta.loader.is_modded() && !instance.loader.is_modded() && instance.game_version == meta.game_version {
+            return Ok(None); // ванильная сборка: сверять нечего
+        }
+        let mut diff = PackDiff { instance: instance.name.clone(), ..Default::default() };
+        if instance.game_version != meta.game_version || instance.loader != meta.loader {
+            diff.other_game = Some(format!("{} {}", instance.loader.display_name(), instance.game_version));
+            return Ok(Some((diff, Vec::new())));
+        }
+        diff.loader_version = instance
+            .loader_version
+            .clone()
+            .filter(|v| meta.installed && meta.loader_version.as_ref().is_some_and(|current| is_newer_build(v, current)));
+
+        let (server_dir, instance_dir) = (store.game_dir(id).join("mods"), dir.join("mods"));
+        let root = store.server_root(id);
+        let skip: Vec<String> = meta.auth_plugin.iter().chain(&meta.skin_plugin).cloned().collect();
+        let (raw, jars, first_time) = {
+            let instance_dir = instance_dir.clone();
+            tokio::task::spawn_blocking(move || {
+                let (server, jars) = (packsync::scan(&server_dir), packsync::scan(&instance_dir));
+                let baseline = packsync::read_baseline(&root);
+                let skip: Vec<&str> = skip.iter().map(String::as_str).collect();
+                let raw = packsync::compare((&server_dir, &server), (&instance_dir, &jars), baseline.as_ref(), &skip);
+                (raw, jars, baseline.is_none())
+            })
+            .await?
+        };
+        diff.changed = raw.changed;
+        diff.removed = raw.removed;
+        diff.only_server = raw.only_server;
+        diff.added = raw.required;
+        // Новый мод сборки может быть и клиентским: решает та же раскладка, что в мастере.
+        if !raw.new.is_empty() {
+            let sorted = modsort::sort(&self.http, &instance_dir, &launcher::mod_index(&dir)).await?;
+            let for_server: HashSet<&str> = sorted.mods.iter().filter(|m| m.place.on_server()).map(|m| m.file.as_str()).collect();
+            diff.added.extend(raw.new.into_iter().filter(|m| for_server.contains(m.file.as_str())));
+        }
+        // Всё совпало, а прошлого списка нет (сервер сделан старой версией Hearth): запоминаем с этого места.
+        if first_time && !diff.has_changes() {
+            let _ = packsync::write_baseline(&store.server_root(id), &jars).await;
+        }
+        Ok(Some((diff, jars)))
+    }
+
+    /// Приводит моды сервера к сборке лаунчера: те же версии, что у владельца в
+    /// игре. `remove_missing` — убрать и те, которых в сборке больше нет (в
+    /// `mods-disabled`). Порядок: копия мира → загрузчик → моды.
+    pub async fn sync_with_pack(&self, id: &str, remove_missing: bool) -> Result<PackSyncResult> {
+        self.ensure_stopped(id, "привести моды к сборке")?;
+        let _ops = self.mod_ops.lock().await;
+        let _busy = self.begin_critical(id)?;
+        let store = self.store();
+        let before = store.load(id)?;
+        let (diff, jars) = self
+            .compute_pack_diff(id)
+            .await?
+            .ok_or_else(|| Error::invalid("Сборки, из которой сделан сервер, больше нет в Hearth Launcher"))?;
+        if let Some(other) = &diff.other_game {
+            return Err(Error::invalid(format!(
+                "Сборка «{}» теперь {other}, а сервер {} {}. Сначала обновите сервер до той же версии",
+                diff.instance,
+                before.loader.display_name(),
+                before.game_version
+            )));
+        }
+
+        let game_dir = store.game_dir(id);
+        let backups_dir = store.backups_dir(id);
+        let backup = {
+            let _backup = self.begin_backup(id)?;
+            backups::backup_world(&game_dir, &level_name(&store, id)?, &backups_dir, BackupKind::BeforeUpdate).await?
+        };
+        let backup = backup
+            .map(|p| p.file_name().unwrap_or_default().to_string_lossy().into_owned())
+            .and_then(|f| backups::list(&backups_dir).into_iter().find(|b| b.file == f));
+
+        // Загрузчик раньше модов: новым модам может быть нужен новый, а не наоборот.
+        if let Some(version) = &diff.loader_version {
+            store
+                .modify(id, |m| {
+                    m.pinned_loader_version = Some(version.clone());
+                    m.installed = false;
+                })
+                .await?;
+            if let Err(e) = self.install_locked(id).await {
+                store
+                    .modify(id, |m| {
+                        m.pinned_loader_version = before.pinned_loader_version.clone();
+                        m.installed = before.installed;
+                    })
+                    .await?;
+                return Err(e);
+            }
+        }
+
+        let instance_id = before.launcher_instance.as_deref().unwrap_or_default();
+        let source = launcher::instance_dir(&Self::launcher_root()?, instance_id)?.join("mods");
+        let mods_dir = game_dir.join("mods");
+        let remove: Vec<String> = diff.changed.iter().map(|c| c.server_file.clone()).collect();
+        // Без повторов: на сервере могли лежать две версии одного мода.
+        let add: std::collections::BTreeSet<String> =
+            diff.changed.iter().map(|c| c.instance_file.clone()).chain(diff.added.iter().map(|m| m.file.clone())).collect();
+        let add: Vec<String> = add.into_iter().collect();
+        {
+            let (mods_dir, staging) = (mods_dir.clone(), store.server_root(id).join("mods-sync.tmp"));
+            tokio::task::spawn_blocking(move || packsync::swap_mods(&mods_dir, &source, &staging, &remove, &add)).await??;
+        }
+        let mut removed = 0;
+        let mut kept: Vec<PackJar> = Vec::new();
+        if remove_missing {
+            for item in &diff.removed {
+                trialrun::disable(&game_dir, &mods_dir, &item.file).await?;
+                removed += 1;
+            }
+        } else if !diff.removed.is_empty() {
+            // Оставлены: запоминаем и их, чтобы разница не потерялась.
+            let files: HashSet<String> = diff.removed.iter().map(|m| m.file.clone()).collect();
+            let dir = mods_dir.clone();
+            kept = tokio::task::spawn_blocking(move || packsync::scan(&dir)).await?;
+            kept.retain(|j| files.contains(&j.file));
+        }
+        let known: Vec<PackJar> = jars.into_iter().chain(kept).collect();
+        packsync::write_baseline(&store.server_root(id), &known).await?;
+        tracing::info!(
+            "Сервер {id}: моды как в сборке «{}»: обновлено {}, добавлено {}, убрано {removed}",
+            diff.instance,
+            diff.changed.len(),
+            diff.added.len()
+        );
+        Ok(PackSyncResult {
+            meta: store.load(id)?,
+            backup,
+            updated: diff.changed.len() as u32,
+            added: diff.added.len() as u32,
+            removed,
+        })
+    }
+
+    /// При запуске: если моды разошлись со сборкой, написать об этом в консоль —
+    /// иначе непонятно, почему игра не пускает на сервер.
+    fn warn_about_pack(self: &Arc<Self>, id: &str) {
+        let this = self.clone();
+        let id = id.to_string();
+        tokio::spawn(async move {
+            match this.pack_diff(&id).await {
+                Ok(Some(diff)) if diff.blocks_players() => {
+                    let what = match &diff.other_game {
+                        Some(other) => format!("сборка теперь {other}"),
+                        None => format!("отличается модов: {}", diff.changed.len() + diff.added.len() + diff.removed.len()),
+                    };
+                    this.push_line(
+                        &id,
+                        ConsoleStream::System,
+                        format!("Сервер и сборка «{}» в лаунчере разошлись ({what}): игра может не пустить на сервер. Исправить можно на вкладке «Моды».", diff.instance),
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!("Сервер {id}: сверка со сборкой не удалась: {e}"),
+            }
+        });
+    }
+
     /// Что попадёт в сборку (без скачивания).
     pub async fn pack_preview(&self, id: &str, opts: PackOptions) -> Result<PackSummary> {
         let store = self.store();
@@ -842,7 +1172,10 @@ impl ServerManager {
             None
         } else {
             match providers::resolve(&self.http, meta.loader, &meta.game_version).await {
-                Ok(artifact) => artifact.loader_version.filter(|b| meta.loader_version.as_ref() != Some(b)),
+                // У сервера из сборки загрузчик бывает новее «рекомендованного»: назад не обновляем.
+                Ok(artifact) => artifact
+                    .loader_version
+                    .filter(|b| meta.loader_version.as_ref().is_none_or(|current| is_newer_build(b, current))),
                 Err(e) => {
                     tracing::warn!("Не удалось проверить сборку {} {}: {e}", meta.loader.display_name(), meta.game_version);
                     None
@@ -859,15 +1192,24 @@ impl ServerManager {
 
     /// Какие моды и плагины есть под версию `target`.
     pub async fn plan_update(&self, id: &str, target: &str) -> Result<UpdatePlan> {
+        Ok(self.plan_with_projects(id, target).await?.0)
+    }
+
+    /// План и проекты Modrinth для файлов из него (файл → проект).
+    async fn plan_with_projects(&self, id: &str, target: &str) -> Result<(UpdatePlan, HashMap<String, String>)> {
         let store = self.store();
         let meta = store.load(id)?;
         let mut compat = Vec::new();
+        let mut projects = HashMap::new();
         if target != meta.game_version && mods::folder_name(meta.loader).is_some() {
             let list = mods::list(&self.http, meta.loader, &meta.game_version, &store.game_dir(id)).await?;
             if !list.online && !list.items.is_empty() {
                 return Err(Error::Network("не удалось проверить моды на Modrinth".into()));
             }
             for item in list.items {
+                if let Some(project) = &item.project_id {
+                    projects.insert(item.file.clone(), project.clone());
+                }
                 let (status, new_version) = match &item.project_id {
                     Some(project) => match mods::find_file(&self.http, meta.loader, target, project).await? {
                         Some(file) => (ModCompatStatus::Ready, Some(file.version)),
@@ -878,11 +1220,12 @@ impl ServerManager {
                 compat.push(ModCompat { title: item.title, file: item.file, status, new_version, client_side: item.client_side });
             }
         }
-        Ok(UpdatePlan {
+        let plan = UpdatePlan {
             target: target.to_string(),
             mods: compat,
             disable_missing: meta.loader.is_modded(),
-        })
+        };
+        Ok((plan, projects))
     }
 
     /// Обновляет сервер. `target = None` — свежая сборка той же версии игры.
@@ -890,7 +1233,7 @@ impl ServerManager {
     /// версию. Если ядро не скачалось, сервер остаётся на прежней версии.
     pub async fn update_server(&self, id: &str, target: Option<&str>) -> Result<UpdateResult> {
         self.ensure_stopped(id, "обновить его")?;
-        let _busy = self.begin_busy(id)?;
+        let _busy = self.begin_critical(id)?;
         let store = self.store();
         let old = store.load(id)?;
         let target = target.unwrap_or(&old.game_version).to_string();
@@ -901,29 +1244,40 @@ impl ServerManager {
                 return Err(Error::invalid(format!("Обновиться можно только на более новую версию, а не на {target}")));
             }
         }
-        let plan = if changes_version { Some(self.plan_update(id, &target).await?) } else { None };
+        let plan = if changes_version { Some(self.plan_with_projects(id, &target).await?) } else { None };
 
         let game_dir = store.game_dir(id);
         let dir = store.backups_dir(id);
         let backup = {
             let _backup = self.begin_backup(id)?;
-            backups::backup_world(&game_dir, &level_name(&store, id), &dir, BackupKind::BeforeUpdate).await?
+            backups::backup_world(&game_dir, &level_name(&store, id)?, &dir, BackupKind::BeforeUpdate).await?
         };
         let backup = backup
             .map(|p| p.file_name().unwrap_or_default().to_string_lossy().into_owned())
             .and_then(|f| backups::list(&dir).into_iter().find(|b| b.file == f));
 
         // Новое ядро. При ошибке возвращаем прежние метаданные: старый jar на месте.
-        let mut next = old.clone();
-        next.game_version = target.clone();
-        // Обновление — это новый загрузчик: версия из сборки лаунчера больше не держит.
-        next.pinned_loader_version = None;
-        store.save(&next).await?;
+        // `installed = false`: если Hearth закроют посреди скачивания, следующий запуск
+        // доставит ядро, а не запустит старый jar под видом новой версии.
+        store
+            .modify(id, |m| {
+                m.game_version = target.clone();
+                m.installed = false;
+                // Обновление — это новый загрузчик: версия из сборки лаунчера больше не держит.
+                m.pinned_loader_version = None;
+            })
+            .await?;
         let old_jar = old.jar.clone();
-        let mut meta = match self.install_locked(id).await {
+        let meta = match self.install_locked(id).await {
             Ok(meta) => meta,
             Err(e) => {
-                store.save(&old).await?;
+                store
+                    .modify(id, |m| {
+                        m.game_version = old.game_version.clone();
+                        m.installed = old.installed;
+                        m.pinned_loader_version = old.pinned_loader_version.clone();
+                    })
+                    .await?;
                 return Err(e);
             }
         };
@@ -934,17 +1288,16 @@ impl ServerManager {
         let mut updated = Vec::new();
         let mut disabled = Vec::new();
         let mut notes = Vec::new();
-        if let Some(plan) = plan {
+        if let Some((plan, projects)) = plan {
             let folder = game_dir.join(mods::folder_name(meta.loader).unwrap_or("mods"));
             for item in plan.mods {
                 match item.status {
                     ModCompatStatus::Ready => {
-                        // Ищем проект по файлу заново: после обновления зависимостей имя могло смениться.
-                        let list = mods::list(&self.http, meta.loader, &old.game_version, &game_dir).await?;
-                        let Some(project) = list.items.iter().find(|m| m.file == item.file).and_then(|m| m.project_id.clone()) else {
+                        if !folder.join(&item.file).is_file() {
                             continue; // уже обновлён как зависимость
-                        };
-                        match mods::install(&self.http, meta.loader, &target, &game_dir, &project, true).await {
+                        }
+                        let Some(project) = projects.get(&item.file) else { continue };
+                        match mods::install(&self.http, meta.loader, &target, &game_dir, project, true).await {
                             Ok(files) => {
                                 self.follow_auth_plugin(&store, id, &files).await?;
                                 updated.extend(files.into_iter().map(|f| f.file));
@@ -953,9 +1306,11 @@ impl ServerManager {
                         }
                     }
                     ModCompatStatus::Missing if plan.disable_missing => {
-                        let off = game_dir.join("mods-disabled");
-                        tokio::fs::create_dir_all(&off).await?;
-                        crate::fsx::rename_with_retry(&folder.join(&item.file), &off.join(&item.file)).await?;
+                        if let Err(e) = trialrun::disable(&game_dir, &folder, &item.file).await {
+                            // Ядро уже новое: остальные моды всё равно надо обработать.
+                            notes.push(format!("{}: ещё не вышел под {target}, уберите его из папки модов сами ({e})", item.title));
+                            continue;
+                        }
                         disabled.push(item.file.clone());
                         notes.push(format!("{}: ещё не вышел под {target}, убран в папку mods-disabled", item.title));
                     }
@@ -968,20 +1323,15 @@ impl ServerManager {
                 }
             }
             // Плагин защиты ников убран: защита больше не работает.
-            meta = store.load(id)?;
-            if meta.auth_plugin.as_ref().is_some_and(|f| disabled.contains(f)) {
-                meta.auth_plugin = None;
-                meta.nick_protection = false;
-                store.save(&meta).await?;
+            let (auth, skin) = self.forget_plugins(&store, id, &disabled).await?;
+            if auth {
                 notes.push("Защита ников выключена: её мод ещё не вышел под новую версию".into());
             }
-            if meta.skin_plugin.as_ref().is_some_and(|f| disabled.contains(f)) {
-                meta.skin_plugin = None;
-                meta.ely_skins = false;
-                store.save(&meta).await?;
+            if skin {
                 notes.push("Скины Ely.by выключены: их мод ещё не вышел под новую версию".into());
             }
         }
+        let meta = store.load(id)?;
         tracing::info!(
             "Сервер {id}: обновлён {} {} → {} (сборка {:?}), моды: {updated:?}, убраны: {disabled:?}",
             meta.loader.display_name(),
@@ -995,7 +1345,7 @@ impl ServerManager {
     /// Hearth помнит плагин защиты ников по имени файла: если его обновили,
     /// запоминаем новое имя.
     async fn follow_auth_plugin(&self, store: &ServerStore, id: &str, files: &[mods::InstalledFile]) -> Result<()> {
-        let mut meta = store.load(id)?;
+        let meta = store.load(id)?;
         let renamed = |current: &Option<String>| {
             let current = current.as_deref()?;
             files.iter().find(|f| f.replaced.as_deref() == Some(current)).map(|f| f.file.clone())
@@ -1006,14 +1356,40 @@ impl ServerManager {
             return Ok(());
         }
         // Плагин скинов тоже помним по имени файла.
-        if auth.is_some() {
-            meta.auth_plugin = auth;
-        }
-        if skin.is_some() {
-            meta.skin_plugin = skin;
-        }
-        store.save(&meta).await?;
+        store
+            .modify(id, |m| {
+                if auth.is_some() {
+                    m.auth_plugin = auth;
+                }
+                if skin.is_some() {
+                    m.skin_plugin = skin;
+                }
+            })
+            .await?;
         Ok(())
+    }
+
+    /// Файлы `removed` убраны из папки модов: если среди них защита ников или
+    /// скины, Hearth о них забывает. Возвращает (была защита, были скины).
+    async fn forget_plugins(&self, store: &ServerStore, id: &str, removed: &[String]) -> Result<(bool, bool)> {
+        let meta = store.load(id)?;
+        let auth = meta.auth_plugin.as_ref().is_some_and(|f| removed.contains(f));
+        let skin = meta.skin_plugin.as_ref().is_some_and(|f| removed.contains(f));
+        if auth || skin {
+            store
+                .modify(id, |m| {
+                    if auth {
+                        m.auth_plugin = None;
+                        m.nick_protection = false;
+                    }
+                    if skin {
+                        m.skin_plugin = None;
+                        m.ely_skins = false;
+                    }
+                })
+                .await?;
+        }
+        Ok((auth, skin))
     }
 
     /// Обновляет все плагины или моды, для которых вышли новые версии.
@@ -1021,10 +1397,17 @@ impl ServerManager {
         self.ensure_stopped(id, "обновить плагины и моды")?;
         let list = self.mods(id).await?;
         let mut updated = Vec::new();
+        let mut failed = Vec::new();
         for item in list.items.iter().filter(|m| m.update.is_some()) {
-            if let Some(project) = &item.project_id {
-                updated.extend(self.install_mod(id, project).await?);
+            let Some(project) = &item.project_id else { continue };
+            // Один не обновился — остальные всё равно обновляем.
+            match self.install_mod(id, project).await {
+                Ok(files) => updated.extend(files),
+                Err(e) => failed.push(format!("{} ({e})", item.title)),
             }
+        }
+        if !failed.is_empty() {
+            return Err(Error::other(format!("Обновлено файлов: {}. Не обновились: {}", updated.len(), failed.join("; "))));
         }
         Ok(updated)
     }
@@ -1166,7 +1549,7 @@ impl ServerManager {
     /// Удаляет сервер с диска. `delete_tunnel`: удалить и его адрес в аккаунте
     /// playit (если не получится, например без интернета, сервер всё равно удаляется).
     pub async fn delete(&self, id: &str, delete_tunnel: bool) -> Result<()> {
-        let _guard = self.begin_busy(id)?;
+        let _guard = self.begin_critical(id)?;
         let store = self.store();
         let tunnel = store.load(id).ok().and_then(|m| m.playit);
         store.delete(id).await?;
@@ -1174,6 +1557,8 @@ impl ServerManager {
             let mut inner = self.lock();
             inner.statuses.remove(id);
             inner.consoles.remove(id);
+            inner.stats.remove(id);
+            inner.history.remove(id);
         }
         self.playit.release(id).await;
         self.direct.forget(id);
@@ -1187,8 +1572,13 @@ impl ServerManager {
 
     // ---- доступ для друзей (playit.gg) ----
 
-    /// Порт сервера. Источник правды — server.properties: его могли поправить вручную.
+    /// Порт сервера. У работающего — тот, на котором он запущен (новый из настроек
+    /// заработает после перезапуска). Иначе источник правды — server.properties:
+    /// его могли поправить вручную.
     fn current_port(&self, store: &ServerStore, id: &str, meta: &ServerMeta) -> u16 {
+        if let Some(running) = self.running(id) {
+            return running.port;
+        }
         store
             .read_properties(id)
             .ok()
@@ -1201,7 +1591,7 @@ impl ServerManager {
     pub async fn enable_friend_access(self: &Arc<Self>, id: &str) -> Result<ServerMeta> {
         let _ops = self.access_ops.lock().await;
         let store = self.store();
-        let mut meta = store.load(id)?;
+        let meta = store.load(id)?;
         if let Some(tunnel) = &meta.playit {
             // Туннель есть. Создаём новый, только если его удалили в панели playit.
             if !self.playit.tunnel_missing(&tunnel.tunnel_id).await {
@@ -1210,12 +1600,21 @@ impl ServerManager {
         }
         let port = self.current_port(&store, id, &meta);
         let tunnel_id = self.playit.create_tunnel(id, port).await?;
-        meta.playit = Some(PlayitTunnel {
-            tunnel_id,
+        let tunnel = PlayitTunnel {
+            tunnel_id: tunnel_id.clone(),
             local_port: port,
             created_at: chrono::Utc::now(),
-        });
-        store.save(&meta).await?;
+        };
+        let meta = match store.modify(id, |m| m.playit = Some(tunnel)).await {
+            Ok(meta) => meta,
+            Err(e) => {
+                // Сервер удалили, пока создавался адрес: лишний туннель в аккаунте не нужен.
+                if let Err(e) = self.playit.delete_tunnel(&tunnel_id).await {
+                    tracing::warn!("Туннель playit {tunnel_id} не удалён: {e}");
+                }
+                return Err(e);
+            }
+        };
         if self.running(id).is_some() {
             self.start_friend_access(id, &meta, port);
         }
@@ -1233,25 +1632,32 @@ impl ServerManager {
     /// под эту версию игры, вернётся `AuthUnavailable`, и интерфейс предложит
     /// включить без защиты.
     pub async fn set_pirate_mode(&self, id: &str, enable: bool, protect: bool) -> Result<PirateResult> {
-        let _guard = self.begin_busy(id)?;
+        let _guard = self.begin_critical(id)?;
         let store = self.store();
         let mut meta = store.load(id)?;
         let mut props = store.read_properties(id)?;
         let game_dir = store.game_dir(id);
-        let level = props.get("level-name").unwrap_or("world").to_string();
+        let level = level_name(&store, id)?;
         if meta.pirate_mode == enable {
             return Ok(PirateResult { meta, backup: None, migrated: 0, auth: None });
         }
 
         let plugin = pirate::auth_plugin_for(meta.loader).filter(|_| protect);
 
-        let backup = backups::backup_world(
-            &game_dir,
-            &level,
-            &store.backups_dir(id),
-            BackupKind::Pirate,
-        )
-        .await?;
+        // На какие UUID переносить вещи, достижения и права игроков. Узнаём до любых
+        // изменений: без ответа Mojang выключить режим нельзя — игроки зашли бы с пустым инвентарём.
+        let map: HashMap<Uuid, Uuid> = if enable {
+            pirate::known_players(&game_dir).iter().map(|(name, uuid)| (*uuid, pirate::offline_uuid(name))).collect()
+        } else {
+            // В пиратском режиме файлы игрока лежат под UUID, посчитанным из ника.
+            self.offline_to_online(&game_dir).await?
+        };
+        let map: HashMap<Uuid, Uuid> = map.into_iter().filter(|(a, b)| a != b).collect();
+
+        let backup = {
+            let _backup = self.begin_backup(id)?;
+            backups::backup_world(&game_dir, &level, &store.backups_dir(id), BackupKind::Pirate).await?
+        };
 
         let mut auth = None;
         if enable {
@@ -1277,24 +1683,6 @@ impl ServerManager {
         }
 
         // Вещи, достижения и права игроков: на новые UUID.
-        let players = pirate::known_players(&game_dir);
-        let map: HashMap<Uuid, Uuid> = if enable {
-            players.iter().map(|(name, uuid)| (*uuid, pirate::offline_uuid(name))).collect()
-        } else {
-            let names: Vec<String> = players.iter().map(|(n, _)| n.clone()).collect();
-            match pirate::online_uuids(&self.http, &names).await {
-                // В пиратском режиме файлы игрока лежат под UUID, посчитанным из ника.
-                Ok(online) => players
-                    .iter()
-                    .filter_map(|(name, _)| Some((pirate::offline_uuid(name), *online.get(&name.to_lowercase())?)))
-                    .collect(),
-                Err(e) => {
-                    tracing::warn!("Не удалось узнать лицензионные UUID, вещи игроков не перенесены: {e}");
-                    HashMap::new()
-                }
-            }
-        };
-        let map: HashMap<Uuid, Uuid> = map.into_iter().filter(|(a, b)| a != b).collect();
         let migrated = {
             let world = game_dir.join(&level);
             let gd = game_dir.clone();
@@ -1312,8 +1700,15 @@ impl ServerManager {
         props.set("enforce-secure-profile", if enable { "false" } else { "true" });
         store.write_properties(id, &props).await?;
 
-        meta.pirate_mode = enable;
-        store.save(&meta).await?;
+        let meta = store
+            .modify(id, |m| {
+                m.pirate_mode = enable;
+                m.auth_plugin = meta.auth_plugin;
+                m.nick_protection = meta.nick_protection;
+                m.skin_plugin = meta.skin_plugin;
+                m.ely_skins = meta.ely_skins;
+            })
+            .await?;
         tracing::info!(
             "Пиратский режим сервера {id}: {} (авторизация: {auth:?}, перенесено игроков: {migrated})",
             if enable { "включён" } else { "выключен" }
@@ -1346,9 +1741,12 @@ impl ServerManager {
         } else {
             remove_auth_plugin(&mut meta, &game_dir).await;
         }
-        meta.nick_protection = on;
-        store.save(&meta).await?;
-        Ok(meta)
+        store
+            .modify(id, |m| {
+                m.nick_protection = on;
+                m.auth_plugin = meta.auth_plugin;
+            })
+            .await
     }
 
     /// Включает или убирает скины Ely.by на сервере в пиратском режиме.
@@ -1370,8 +1768,12 @@ impl ServerManager {
         } else {
             remove_skin_plugin(&mut meta, &game_dir).await;
         }
-        meta.ely_skins = on;
-        store.save(&meta).await?;
+        let meta = store
+            .modify(id, |m| {
+                m.ely_skins = on;
+                m.skin_plugin = meta.skin_plugin;
+            })
+            .await?;
         tracing::info!("Сервер {id}: скины Ely.by {}", if on { "включены" } else { "выключены" });
         Ok(meta)
     }
@@ -1382,14 +1784,23 @@ impl ServerManager {
     pub async fn try_direct_access(self: &Arc<Self>, id: &str) -> Result<DirectAttempt> {
         let _ops = self.access_ops.lock().await;
         let store = self.store();
-        let mut meta = store.load(id)?;
+        let meta = store.load(id)?;
         let port = self.current_port(&store, id, &meta);
         let running = self.running(id).is_some();
         match self.direct.probe(id, port, running).await {
             Ok(address) => {
                 tracing::info!("Прямое подключение для сервера {id}: {address}");
-                meta.direct_access = true;
-                store.save(&meta).await?;
+                let meta = match store.modify(id, |m| m.direct_access = true).await {
+                    Ok(meta) => meta,
+                    Err(e) => {
+                        self.direct.forget(id);
+                        return Err(e);
+                    }
+                };
+                // Сервер остановили, пока роутер открывал порт: держать порт открытым незачем.
+                if running && self.running(id).is_none() {
+                    self.direct.stop(id);
+                }
                 // Интерфейс перечитает сервер и увидит, что доступ включён.
                 self.direct.notify(id);
                 Ok(DirectAttempt {
@@ -1413,11 +1824,10 @@ impl ServerManager {
     pub async fn disable_friend_access(&self, id: &str) -> Result<ServerMeta> {
         let _ops = self.access_ops.lock().await;
         let store = self.store();
-        let mut meta = store.load(id)?;
+        let meta = store.load(id)?;
         if meta.direct_access {
-            meta.direct_access = false;
             self.direct.forget(id);
-            store.save(&meta).await?;
+            let meta = store.modify(id, |m| m.direct_access = false).await?;
             self.sink.emit(Event::Direct(crate::direct::DirectEvent {
                 server_id: id.to_string(),
                 info: DirectInfo::default(),
@@ -1434,8 +1844,7 @@ impl ServerManager {
                 Err(e) => tracing::warn!("Туннель playit {} не удалён: {e}", tunnel.tunnel_id),
             }
         }
-        meta.playit = None;
-        store.save(&meta).await?;
+        let meta = store.modify(id, |m| m.playit = None).await?;
         self.playit.release(id).await;
         Ok(meta)
     }
@@ -1497,13 +1906,14 @@ impl ServerManager {
                 match this.playit.configure_port(&tunnel.tunnel_id, port).await {
                     Ok(()) => {
                         let _ops = this.access_ops.lock().await;
-                        let store = this.store();
-                        if let Ok(mut meta) = store.load(&id) {
-                            if let Some(t) = meta.playit.as_mut().filter(|t| t.tunnel_id == tunnel.tunnel_id) {
-                                t.local_port = port;
-                                let _ = store.save(&meta).await;
-                            }
-                        }
+                        let _ = this
+                            .store()
+                            .modify(&id, |m| {
+                                if let Some(t) = m.playit.as_mut().filter(|t| t.tunnel_id == tunnel.tunnel_id) {
+                                    t.local_port = port;
+                                }
+                            })
+                            .await;
                     }
                     Err(e) => this.push_line(&id, ConsoleStream::System, format!("Доступ для друзей: {e}")),
                 }
@@ -1542,9 +1952,9 @@ impl ServerManager {
     /// после перезапуска.
     pub async fn set_properties(&self, id: &str, entries: Vec<PropertyEntry>) -> Result<()> {
         let store = self.store();
-        let mut meta = store.load(id)?;
+        let meta = store.load(id)?;
         let mut props = store.read_properties(id)?;
-        let mut port_changed = false;
+        let mut new_port = None;
         for entry in entries {
             let key = entry.key.trim();
             if key.is_empty() || key.contains(['\n', '\r']) || entry.value.contains(['\n', '\r']) {
@@ -1558,16 +1968,16 @@ impl ServerManager {
                     .ok()
                     .filter(|p| *p >= 1024)
                     .ok_or_else(|| Error::invalid("Порт должен быть числом от 1024 до 65535"))?;
-                if port != meta.port {
-                    meta.port = port;
-                    port_changed = true;
-                }
+                new_port = Some(port).filter(|p| *p != meta.port);
+            }
+            if key == "level-name" && !entry.value.trim().is_empty() {
+                servers::validate_level_name(entry.value.trim())?;
             }
             props.set(key, &entry.value);
         }
         store.write_properties(id, &props).await?;
-        if port_changed {
-            store.save(&meta).await?;
+        if let Some(port) = new_port {
+            store.modify(id, |m| m.port = port).await?;
         }
         Ok(())
     }
@@ -1622,17 +2032,31 @@ impl ServerManager {
             .await?;
 
         let game_dir = store.game_dir(id);
-        for spec in artifact.extra.iter().chain(std::iter::once(&artifact.jar)) {
+        // Сначала скачиваем всё рядом, потом меняем разом: если второй файл не
+        // скачался, прежняя версия сервера остаётся целой.
+        let fresh = |name: &str| game_dir.join(format!("{name}.new"));
+        let specs: Vec<_> = artifact.extra.iter().chain(std::iter::once(&artifact.jar)).collect();
+        for spec in &specs {
             let msg = format!("Скачиваю {}", spec.file_name);
             self.emit_install(id, InstallProgress::step(InstallStage::Server, msg.clone()));
-            self.http
+            let result = self
+                .http
                 .download(
                     &spec.url,
-                    &game_dir.join(&spec.file_name),
+                    &fresh(&spec.file_name),
                     spec.checksum.as_ref(),
                     progress_reporter(&self.sink, id, InstallStage::Server, msg),
                 )
-                .await?;
+                .await;
+            if let Err(e) = result {
+                for spec in &specs {
+                    let _ = tokio::fs::remove_file(fresh(&spec.file_name)).await;
+                }
+                return Err(e);
+            }
+        }
+        for spec in &specs {
+            crate::fsx::rename_with_retry(&fresh(&spec.file_name), &game_dir.join(&spec.file_name)).await?;
         }
 
         // Пиратский режим выбран в мастере: ставим защиту ников вместе с сервером.
@@ -1695,19 +2119,34 @@ impl ServerManager {
             None => artifact.jar.file_name.clone(),
         };
 
-        meta.jar = Some(launch);
-        meta.java_major = Some(java_major);
-        meta.jvm_flags = artifact.jvm_flags;
-        meta.loader_version = artifact.loader_version;
-        meta.installed = true;
-        store.save(&meta).await?;
-        Ok(meta)
+        // Установка идёт минуты: записываем только своё, чтобы не затереть
+        // настройки, которые за это время поменяли.
+        store
+            .modify(id, |m| {
+                m.jar = Some(launch);
+                m.java_major = Some(java_major);
+                m.jvm_flags = artifact.jvm_flags;
+                m.loader_version = artifact.loader_version;
+                m.installed = true;
+                m.auth_plugin = meta.auth_plugin;
+                m.nick_protection = meta.nick_protection;
+                m.skin_plugin = meta.skin_plugin;
+                m.ely_skins = meta.ely_skins;
+            })
+            .await
     }
 
     /// Запускает установщик NeoForge/Forge (`--install-server`) в папке сервера.
     /// Его вывод идёт в консоль сервера; после установки сам установщик и его
     /// лог удаляются.
     async fn run_installer(&self, id: &str, java: &std::path::Path, game_dir: &std::path::Path, installer: &str) -> Result<()> {
+        let result = self.run_installer_process(id, java, game_dir, installer).await;
+        let _ = tokio::fs::remove_file(game_dir.join(installer)).await;
+        let _ = tokio::fs::remove_file(game_dir.join(format!("{installer}.log"))).await;
+        result
+    }
+
+    async fn run_installer_process(&self, id: &str, java: &std::path::Path, game_dir: &std::path::Path, installer: &str) -> Result<()> {
         let mut cmd = tokio::process::Command::new(java);
         // `--installServer` понимают и Forge, и NeoForge (у NeoForge есть ещё `--install-server`).
         cmd.args(["-jar", installer, "--installServer", "."])
@@ -1728,10 +2167,13 @@ impl ServerManager {
         let stdout = child.stdout.take().expect("stdout piped");
         let stderr = child.stderr.take().expect("stderr piped");
         let pump = |reader: Box<dyn AsyncRead + Unpin + Send>| async move {
-            let mut lines = BufReader::new(reader).lines();
+            // Не `lines()`: на русской Windows вывод бывает не в UTF-8, и чтение оборвалось бы.
+            let mut reader = BufReader::new(reader);
             let mut out = Vec::new();
-            while let Ok(Some(line)) = lines.next_line().await {
-                out.push(line);
+            let mut buf = Vec::new();
+            while reader.read_until(b'\n', &mut buf).await.is_ok_and(|n| n > 0) {
+                out.push(process::decode_line(&buf));
+                buf.clear();
             }
             out
         };
@@ -1745,8 +2187,6 @@ impl ServerManager {
         }) {
             self.push_line(id, ConsoleStream::System, format!("Установщик: {line}"));
         }
-        let _ = tokio::fs::remove_file(game_dir.join(installer)).await;
-        let _ = tokio::fs::remove_file(game_dir.join(format!("{installer}.log"))).await;
         if !status.success() {
             for line in err.iter().rev().take(5).rev() {
                 self.push_line(id, ConsoleStream::Stderr, line.clone());
@@ -1764,6 +2204,11 @@ impl ServerManager {
         let mut meta = store.load(id)?;
         let accepted_at = meta.eula_accepted_at.ok_or(Error::EulaNotAccepted)?;
         let game_dir = store.game_dir(id);
+
+        // До установки: её сообщения (например, «защита ников не поставлена») должны остаться видны.
+        if let Some(console) = self.lock().consoles.get_mut(id) {
+            console.clear();
+        }
 
         let jar_missing = meta
             .jar
@@ -1783,7 +2228,15 @@ impl ServerManager {
             .get("server-port")
             .and_then(|p| p.trim().parse::<u16>().ok())
             .unwrap_or(meta.port);
-        if self.lock().running.values().any(|r| r.port == port) || !port_is_free(port) {
+        {
+            // Порт занимаем сразу: до попадания в `running` ещё далеко (может качаться Java).
+            let mut inner = self.lock();
+            if inner.running.values().any(|r| r.port == port) || inner.starting_ports.values().any(|p| *p == port) {
+                return Err(Error::PortBusy(port));
+            }
+            inner.starting_ports.insert(id.to_string(), port);
+        }
+        if !port_is_free(port) {
             return Err(Error::PortBusy(port));
         }
 
@@ -1800,8 +2253,7 @@ impl ServerManager {
         servers::write_eula(&game_dir, accepted_at).await?;
         // AuthMe создаёт config.yml при первом запуске: со второго запуска он говорит по-русски.
         if meta.pirate_mode && meta.loader.is_paper_like() && !meta.auth_lang_set && pirate::authme_russian(&game_dir) {
-            meta.auth_lang_set = true;
-            store.save(&meta).await?;
+            meta = store.modify(id, |m| m.auth_lang_set = true).await?;
         }
         // Плагин скинов мог пересоздать свои настройки: Ely.by должен оставаться включён.
         if meta.skin_plugin.is_some() {
@@ -1813,11 +2265,8 @@ impl ServerManager {
             .java_major
             .unwrap_or_else(|| java::fallback_major(&meta.game_version));
         let (java_major, java_exe) = self.java.ensure(required, |_, _| {}).await?;
-        let args = process::build_args(&meta, &jar);
+        let args = process::build_args(&meta, &jar, java_major);
 
-        if let Some(console) = self.lock().consoles.get_mut(id) {
-            console.clear();
-        }
         self.push_line(
             id,
             ConsoleStream::System,
@@ -1875,6 +2324,10 @@ impl ServerManager {
             stats_wake: tokio::sync::Notify::new(),
             is_paper: meta.loader.is_paper_like(),
             auto_stop_minutes: AtomicU32::new(meta.auto_stop_minutes),
+            backup_every_minutes: AtomicU32::new(meta.auto_backup.every_minutes),
+            backup_failed: AtomicBool::new(false),
+            crash_report: AtomicBool::new(false),
+            saved_after_crash: AtomicBool::new(false),
         });
         self.lock().running.insert(id.to_string(), running.clone());
         self.report_to_watchdog();
@@ -1909,13 +2362,15 @@ impl ServerManager {
 
             let code = exit.ok().and_then(|s| s.code());
             let requested = running.stop_requested.load(Ordering::SeqCst);
+            // Код 0 бывает и у падения: Minecraft пишет отчёт и завершается «нормально».
+            let crashed = running.crash_report.load(Ordering::SeqCst) || this.status(&id) == ServerStatus::Starting;
             {
                 let mut inner = this.lock();
                 inner.running.remove(&id);
                 inner.stats.remove(&id);
             }
             this.report_to_watchdog();
-            let (status, message) = if requested || code == Some(0) {
+            let (status, message) = if requested || (code == Some(0) && !crashed) {
                 (ServerStatus::Stopped, "Сервер остановлен".to_string())
             } else {
                 let code_text = code.map_or("неизвестен".to_string(), |c| c.to_string());
@@ -1925,12 +2380,23 @@ impl ServerManager {
                 )
             };
             this.push_line(&id, ConsoleStream::System, message);
+            this.direct.stop(&id);
             this.set_status(&id, status);
             let _ = exit_tx.send(true);
-            this.direct.stop(&id);
             this.playit.release(&id).await;
+            // Пока агент останавливался, сервер могли запустить снова (перезапуск).
+            if let Some(meta) = this.running(&id).and_then(|_| this.store().load(&id).ok()) {
+                if meta.playit.is_some() && !meta.direct_access {
+                    if let Err(e) = this.playit.acquire(&id).await {
+                        tracing::warn!("Сервер {id}: агент playit не запустился: {e}");
+                    }
+                }
+            }
         });
         self.start_friend_access(&id_owned, &meta, port);
+        if meta.launcher_instance.is_some() && !self.lock().trials.contains(&id_owned) {
+            self.warn_about_pack(&id_owned);
+        }
         Ok(())
     }
 
@@ -1957,9 +2423,54 @@ impl ServerManager {
         })
     }
 
-    fn on_output(&self, id: &str, stream: ConsoleStream, text: String) {
+    /// Следит за падением: Minecraft пишет отчёт, сохраняет мир и должен
+    /// завершиться, но моды часто держат процесс живым. Тогда сервер числился бы
+    /// работающим, а команда `stop` уходила бы в никуда.
+    fn watch_crash(self: &Arc<Self>, id: &str, text: &str) {
+        let report = text.contains("This crash report has been saved to");
+        let stopping = text.contains("Stopping server");
+        let saved = text.contains("All dimensions are saved");
+        if !(report || stopping || saved) {
+            return;
+        }
+        let Some(running) = self.running(id) else { return };
+        let plain = process::strip_ansi(text);
+        let message = process::log_message(&plain);
+        if message.starts_with("This crash report has been saved to") {
+            running.crash_report.store(true, Ordering::SeqCst);
+        } else if saved && !message.starts_with('<') && running.crash_report.load(Ordering::SeqCst) {
+            running.saved_after_crash.store(true, Ordering::SeqCst);
+        } else if message.trim_end() == "Stopping server"
+            && running.crash_report.load(Ordering::SeqCst)
+            && !running.stop_requested.load(Ordering::SeqCst)
+        {
+            self.set_status(id, ServerStatus::Stopping);
+            let this = self.clone();
+            let id = id.to_string();
+            tokio::spawn(async move {
+                let started = Instant::now();
+                loop {
+                    let limit = if running.saved_after_crash.load(Ordering::SeqCst) { CRASH_LINGER } else { CRASH_LINGER_MAX };
+                    if wait_exit(&running, Duration::from_secs(1)).await.is_ok() {
+                        return;
+                    }
+                    if started.elapsed() >= limit {
+                        break;
+                    }
+                }
+                this.push_line(&id, ConsoleStream::System, "Сервер упал, но его процесс не закрылся сам: завершаю.".into());
+                running.terminate();
+            });
+        }
+    }
+
+    fn on_output(self: &Arc<Self>, id: &str, stream: ConsoleStream, text: String) {
         let ready = process::is_ready_line(&text);
-        let hint = process::hint_for_line(&text);
+        // Только при запуске: потом те же слова может написать игрок в чате.
+        let hint = process::hint_for_line(&text).filter(|_| self.status(id) == ServerStatus::Starting);
+        if stream == ConsoleStream::Stdout {
+            self.watch_crash(id, &text);
+        }
         // Игрок зашёл или вышел: обновить список онлайн сразу, а не через 5 секунд.
         if text.contains(" joined the game") || text.contains(" left the game") {
             if let Some(running) = self.running(id) {
@@ -2107,7 +2618,8 @@ impl ServerManager {
             }
             self.emit_trial(id, attempt, changes.join("\n"));
         }
-        let problem = format!("Сервер не запустился и за {TRIAL_ATTEMPTS} попыток");
+        // Последние правки уже внесены, но ещё не проверены запуском.
+        let problem = format!("За {TRIAL_ATTEMPTS} попыток сервер не запустился без замечаний. Последние правки модов внесены — попробуйте ещё раз");
         self.push_line(id, ConsoleStream::System, format!("Пробный запуск: {problem}."));
         report.problem = Some(problem);
         Ok(report)
@@ -2248,23 +2760,12 @@ impl ServerManager {
 
         // Убран мод, который ставил сам Hearth: защита ников или скины больше не работают.
         if !removed_files.is_empty() {
-            let store = self.store();
-            let mut meta = store.load(id)?;
-            let mut dirty = false;
-            if meta.auth_plugin.as_ref().is_some_and(|f| removed_files.contains(f)) {
-                meta.auth_plugin = None;
-                meta.nick_protection = false;
-                dirty = true;
+            let (auth, skin) = self.forget_plugins(&self.store(), id, &removed_files).await?;
+            if auth {
                 changes.push("Защита ников выключена: её мод мешал серверу запуститься".into());
             }
-            if meta.skin_plugin.as_ref().is_some_and(|f| removed_files.contains(f)) {
-                meta.skin_plugin = None;
-                meta.ely_skins = false;
-                dirty = true;
+            if skin {
                 changes.push("Скины Ely.by выключены: их мод мешал серверу запуститься".into());
-            }
-            if dirty {
-                store.save(&meta).await?;
             }
         }
         Ok(changes)
@@ -2334,6 +2835,9 @@ impl ServerManager {
                 Ok(None) => {}
                 Err(e) => {
                     tracing::warn!("Автобэкап сервера {id} не удался: {e}");
+                    if let Some(running) = this.running(&id) {
+                        running.backup_failed.store(true, Ordering::SeqCst);
+                    }
                     this.push_line(&id, ConsoleStream::System, format!("Автобэкап не удался: {e}"));
                 }
             }
@@ -2357,6 +2861,7 @@ impl ServerManager {
             let mut empty_since: Option<Instant> = None;
             // Автобэкап: когда пора и играл ли кто-нибудь с прошлой копии.
             let mut next_backup = this.first_auto_backup(&id);
+            let mut backup_every = running.backup_every_minutes.load(Ordering::SeqCst);
             let mut played = false;
             loop {
                 tokio::select! {
@@ -2421,7 +2926,11 @@ impl ServerManager {
                         let since = *empty_since.get_or_insert_with(Instant::now);
                         let minutes = running.auto_stop_minutes.load(Ordering::SeqCst);
                         let minute = Duration::from_millis(this.minute_ms.load(Ordering::Relaxed));
-                        if minutes > 0 && since.elapsed() >= minute * minutes {
+                        let expired = minutes > 0 && since.elapsed() >= minute * minutes;
+                        // Мир ещё предгенерируется (обычно как раз на пустом сервере): отсчёт заново.
+                        if expired && Self::rcon_command(&running, "chunky progress").await.is_ok_and(|r| presets::parse_progress(&r).running) {
+                            empty_since = None;
+                        } else if expired {
                             empty_since = None;
                             this.push_line(
                                 &id,
@@ -2442,6 +2951,18 @@ impl ServerManager {
                     } else {
                         empty_since = None;
                         played = true;
+                    }
+                    // Расписание поменяли на ходу: сдвигаем срок, а не ждём старого.
+                    let every = running.backup_every_minutes.load(Ordering::SeqCst);
+                    if every != backup_every {
+                        let old = Duration::from_secs(u64::from(backup_every) * 60);
+                        let new = Duration::from_secs(u64::from(every) * 60);
+                        next_backup = (next_backup + new).checked_sub(old).unwrap_or_else(Instant::now).max(Instant::now());
+                        backup_every = every;
+                    }
+                    if running.backup_failed.swap(false, Ordering::SeqCst) {
+                        played = true;
+                        next_backup = Instant::now() + RETRY_AUTO_BACKUP;
                     }
                     if played && Instant::now() >= next_backup && !this.backup_in_progress(&id) {
                         let auto = this.store().load(&id).map(|m| m.auto_backup).unwrap_or_default();
@@ -2520,14 +3041,32 @@ impl ServerManager {
 
     async fn stop_server(&self, id: &str, timeout: Duration) -> Result<()> {
         let running = self.running(id).ok_or(Error::NotRunning)?;
-        if !running.stop_requested.swap(true, Ordering::SeqCst) {
+        self.send_stop(id, &running).await;
+        wait_exit(&running, timeout).await
+    }
+
+    /// Отправляет `stop` один раз за запуск. Если мир как раз копируется, сначала
+    /// ждёт конца: последнее сохранение испортило бы копию.
+    async fn send_stop(&self, id: &str, running: &RunningServer) {
+        let first = !running.stop_requested.swap(true, Ordering::SeqCst);
+        if first {
             self.set_status(id, ServerStatus::Stopping);
             self.push_line(id, ConsoleStream::Input, "stop".into());
-            if let Err(e) = write_line(&running, "stop").await {
+        }
+        if self.backup_in_progress(id) {
+            if first {
+                self.push_line(id, ConsoleStream::System, "Дожидаюсь конца копирования мира, потом выключаю".into());
+            }
+            tokio::select! {
+                _ = self.wait_backup(id) => {}
+                _ = wait_exit(running, BACKUP_WAIT) => {}
+            }
+        }
+        if first {
+            if let Err(e) = write_line(running, "stop").await {
                 tracing::warn!("Не удалось отправить stop серверу {id}: {e}");
             }
         }
-        wait_exit(&running, timeout).await
     }
 
     /// Принудительное завершение. Интерфейс вызывает его только после
@@ -2541,15 +3080,14 @@ impl ServerManager {
         let running = self.running(id).ok_or(Error::NotRunning)?;
         running.stop_requested.store(true, Ordering::SeqCst);
         self.push_line(id, ConsoleStream::System, "Принудительное завершение сервера".into());
-        if let Some(tx) = running.kill_tx.lock().unwrap_or_else(|p| p.into_inner()).take() {
-            let _ = tx.send(());
-        }
+        running.terminate();
         Ok(())
     }
 
     pub async fn restart(self: &Arc<Self>, id: &str) -> Result<()> {
         if self.running(id).is_some() {
             self.stop(id, STOP_TIMEOUT).await?;
+            self.wait_backup(id).await;
         }
         self.start(id).await
     }
@@ -2562,8 +3100,11 @@ impl ServerManager {
             return Err(Error::invalid("Введите команду"));
         }
         let running = self.running(id).ok_or(Error::NotRunning)?;
-        if command.eq_ignore_ascii_case("stop") && !running.stop_requested.swap(true, Ordering::SeqCst) {
-            self.set_status(id, ServerStatus::Stopping);
+        if command.eq_ignore_ascii_case("stop") {
+            // Как кнопка «Остановить»: и пробный запуск больше не пробует, и копия мира не портится.
+            self.cancel_trial(id);
+            self.send_stop(id, &running).await;
+            return Ok(());
         }
         self.push_line(id, ConsoleStream::Input, command.to_string());
         write_line(&running, command)
@@ -2574,7 +3115,13 @@ impl ServerManager {
     /// Останавливает все серверы при выходе из приложения. Сервер, который не
     /// успел сохраниться за `timeout`, завершается принудительно.
     pub async fn stop_all(&self, timeout: Duration) {
-        let ids: Vec<String> = self.lock().running.keys().cloned().collect();
+        let ids: Vec<String> = {
+            let mut inner = self.lock();
+            // Пробный запуск между попытками снова поднял бы сервер.
+            let trials: Vec<String> = inner.trials.iter().cloned().collect();
+            inner.trial_cancel.extend(trials);
+            inner.running.keys().cloned().collect()
+        };
         let tasks = ids.iter().map(|id| async move {
             if let Err(e) = self.stop(id, timeout).await {
                 tracing::warn!("Сервер {id} не остановился ({e}), завершаю принудительно");
@@ -2662,4 +3209,18 @@ fn progress_reporter(
 fn is_unknown_command(reply: &str) -> bool {
     let lower = reply.to_lowercase();
     lower.contains("unknown or incomplete command") || lower.contains("unknown command")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn newer_builds() {
+        assert!(is_newer_build("261", "260"));
+        assert!(is_newer_build("47.4.28", "47.4.0"));
+        assert!(is_newer_build("0.20.10", "0.20.9"));
+        assert!(!is_newer_build("47.4.0", "47.4.28"), "назад не обновляем");
+        assert!(!is_newer_build("26.1.2.130", "26.1.2.130"));
+    }
 }

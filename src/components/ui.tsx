@@ -226,6 +226,8 @@ export function Dialog({
   wide?: boolean;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
+  const openRef = useRef(open);
+  openRef.current = open;
   useEffect(() => {
     const d = ref.current;
     if (!d) return;
@@ -235,7 +237,15 @@ export function Dialog({
   return (
     <dialog
       ref={ref}
-      onClose={onClose}
+      onClose={() => {
+        onClose();
+        // Второе нажатие Esc браузер отменить не даёт. Если окно закрывать нельзя
+        // (идёт обновление), открываем его снова, иначе оно пропало бы насовсем.
+        setTimeout(() => {
+          const d = ref.current;
+          if (openRef.current && d && !d.open) d.showModal();
+        }, 0);
+      }}
       onCancel={(e) => {
         e.preventDefault();
         onClose();

@@ -28,6 +28,8 @@ pub struct JarMeta {
     pub mod_ids: Vec<String>,
     /// Название из метаданных, если есть.
     pub name: Option<String>,
+    /// Версия мода, если она указана.
+    pub version: Option<String>,
     /// Обязательные зависимости (без самой игры, загрузчика и Java).
     pub deps: Vec<JarDep>,
     /// `environment` из fabric.mod.json: `client`, `server` или `*`.
@@ -57,6 +59,12 @@ pub fn read(path: &Path) -> JarMeta {
     }
     if let Some(text) = read_text(&mut zip, "fabric.mod.json") {
         parse_fabric(&text, &mut meta);
+    }
+    // `${file.jarVersion}` — версия записана в манифесте jar.
+    if meta.version.as_ref().is_some_and(|v| v.contains("${")) {
+        meta.version = read_text(&mut zip, "META-INF/MANIFEST.MF")
+            .and_then(|t| t.lines().find_map(|l| l.strip_prefix("Implementation-Version:").map(|v| v.trim().to_string())))
+            .filter(|v| !v.is_empty());
     }
 
     // Конфиги mixin лежат в корне jar: `xxx.mixins.json`, `mixins.xxx.json`.
@@ -104,6 +112,9 @@ fn parse_mods_toml(text: &str, meta: &mut JarMeta) {
             if meta.name.is_none() {
                 meta.name = m.get("displayName").and_then(|v| v.as_str()).map(str::to_string);
             }
+            if meta.version.is_none() {
+                meta.version = m.get("version").and_then(|v| v.as_str()).map(str::to_string);
+            }
             if let Some(dt) = m.get("displayTest").and_then(|v| v.as_str()) {
                 meta.display_test = Some(dt.to_ascii_uppercase());
             }
@@ -150,6 +161,9 @@ fn parse_fabric(text: &str, meta: &mut JarMeta) {
     if meta.name.is_none() {
         meta.name = json.get("name").and_then(|v| v.as_str()).map(str::to_string);
     }
+    if meta.version.is_none() {
+        meta.version = json.get("version").and_then(|v| v.as_str()).map(str::to_string);
+    }
     if let Some(env) = json.get("environment").and_then(|v| v.as_str()) {
         meta.fabric_environment = Some(env.to_ascii_lowercase());
     }
@@ -189,6 +203,17 @@ pub(crate) mod tests {
             zip.write_all(text.as_bytes()).unwrap();
         }
         zip.finish().unwrap();
+    }
+
+    #[test]
+    fn version_from_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let jar = dir.path().join("a.jar");
+        let toml = "[[mods]]\nmodId = \"a\"\nversion = \"${file.jarVersion}\"\n";
+        make_jar(&jar, &[("META-INF/mods.toml", toml), ("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\r\nImplementation-Version: 1.2.3\r\n")]);
+        assert_eq!(read(&jar).version.as_deref(), Some("1.2.3"));
+        make_jar(&jar, &[("META-INF/mods.toml", toml)]);
+        assert_eq!(read(&jar).version, None);
     }
 
     #[test]

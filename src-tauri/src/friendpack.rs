@@ -143,6 +143,13 @@ struct Jar {
 }
 
 impl Jar {
+    /// Тот же мод (возможно, другой версии): общий id мода или проект Modrinth.
+    fn same_mod(&self, other: &Jar, by_hash: &HashMap<String, Version>) -> bool {
+        let project = |j: &Jar| by_hash.get(&j.sha1).map(|v| v.project_id.as_str());
+        self.meta.mod_ids.iter().any(|id| other.meta.mod_ids.contains(id))
+            || project(self).is_some_and(|p| project(other) == Some(p))
+    }
+
     /// В самом jar написано, что он только для сервера.
     fn server_only(&self) -> bool {
         self.meta.fabric_environment.as_deref() == Some("server") || self.meta.display_test.as_deref() == Some("IGNORE_SERVER_VERSION")
@@ -236,10 +243,15 @@ async fn collect(
 
     // Сборка лаунчера: всё, с чем играет владелец. Зависимости там уже есть.
     if let Some(inst) = instance {
-        for jar in &instance_jars {
-            let path = inst.mods_dir.join(&jar.file);
+        for own in &instance_jars {
+            // Версии разошлись: друзья заходят на сервер, поэтому им нужна версия сервера.
+            let on_server = server_jars.iter().find(|s| s.same_mod(own, &by_hash)).filter(|s| s.sha1 != own.sha1);
+            let (jar, path) = match on_server {
+                Some(s) => (s, folder.join(&s.file)),
+                None => (own, inst.mods_dir.join(&own.file)),
+            };
             // У файлов не с Modrinth лаунчер пишет в название имя файла: тогда лучше имя из jar.
-            let entry = inst.index.get(&jar.file);
+            let entry = inst.index.get(&own.file);
             let index_title = entry.map(|e| e.title.trim().to_string()).filter(|t| !t.is_empty());
             let jar_name = jar.meta.name.as_ref().map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
             let title = if entry.is_some_and(|e| e.project_id.is_some()) { index_title.or(jar_name) } else { jar_name.or(index_title) }
@@ -247,7 +259,9 @@ async fn collect(
             match by_hash.get(&jar.sha1) {
                 Some(v) => {
                     if let Some(file) = PackFile::from_version(&title, v, Some(&jar.sha1), Some(path)) {
-                        taken.push(&mut files, file, Some(&v.project_id), Some(&jar.sha1));
+                        if taken.push(&mut files, file, Some(&v.project_id), Some(&jar.sha1)) && on_server.is_some() {
+                            deps.extend(required(v));
+                        }
                     }
                 }
                 None => {
@@ -475,7 +489,10 @@ pub async fn build(
             let _ = std::fs::remove_file(&part);
             return Err(e);
         }
-        crate::fsx::rename_with_retry_sync(&part, &dest)?;
+        if let Err(e) = crate::fsx::rename_with_retry_sync(&part, &dest) {
+            let _ = std::fs::remove_file(&part);
+            return Err(e.into());
+        }
         Ok(())
     })
     .await??;

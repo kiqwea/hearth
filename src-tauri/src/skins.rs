@@ -75,12 +75,17 @@ pub fn configure(game_dir: &Path, loader: Loader) -> Result<()> {
 
 /// SkinsRestorer: `api.elyByEnabled: true` в config.yml.
 fn configure_skinsrestorer(path: &Path) -> Result<()> {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            std::fs::write(path, "api:\n  elyByEnabled: true\n")?;
+            return Ok(());
         }
-        std::fs::write(path, "api:\n  elyByEnabled: true\n")?;
-        return Ok(());
+        // Файл есть, но не читается (занят, чужая кодировка): настройки не затираем.
+        Err(e) => return Err(e.into()),
     };
     let mut found = false;
     let mut changed = false;
@@ -123,7 +128,8 @@ fn configure_skinrestorer(path: &Path) -> Result<()> {
             Ok(value) if value.is_object() => value,
             _ => json!({ "version": SKINRESTORER_CONFIG_VERSION }),
         },
-        Err(_) => json!({ "version": SKINRESTORER_CONFIG_VERSION, "language": "ru_ru" }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({ "version": SKINRESTORER_CONFIG_VERSION, "language": "ru_ru" }),
+        Err(e) => return Err(e.into()),
     };
     // Файл старого формата (без версии) мод сначала переделает сам: не трогаем.
     if config.get("version").and_then(Value::as_i64).unwrap_or(1) < SKINRESTORER_CONFIG_VERSION {

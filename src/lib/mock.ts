@@ -79,6 +79,8 @@ export function createMockApi(): HearthApi {
   const handlers = new Set<(e: Event) => void>();
   const emit = (e: Event) => handlers.forEach((h) => h(e));
 
+  /** Серверы, у которых моды уже «как в сборке». */
+  const syncedPacks = new Set<string>();
   const servers = new Map<
     string,
     { meta: ServerMeta; status: ServerStatus; props: Record<string, string>; direct?: DirectInfo | null }
@@ -771,6 +773,29 @@ export function createMockApi(): HearthApi {
     },
     pregenCancel: async (id) => {
       pregen.delete(id);
+    },
+    packDiff: async (id) => {
+      await wait(400);
+      if (!servers.get(id)?.meta.launcherInstance) return null;
+      if (syncedPacks.has(id))
+        return { instance: "BMC6", otherGame: null, loaderVersion: null, changed: [], added: [], removed: [], onlyServer: [] };
+      return {
+        instance: "BMC6",
+        otherGame: null,
+        loaderVersion: null,
+        changed: [
+          { title: "Waystones", serverFile: "waystones-18.jar", instanceFile: "waystones-19.jar", serverVersion: "26.1.2.18", instanceVersion: "26.1.2.19", serverNewer: false },
+          { title: "Collective", serverFile: "collective-9.9.jar", instanceFile: "collective-9.8.jar", serverVersion: "9.9", instanceVersion: "9.8", serverNewer: true },
+        ],
+        added: [{ title: "Fancy Tab Sections", file: "fancytabsections-7.0.jar" }],
+        removed: [{ title: "Farmer's Delight", file: "farmersdelight-1.jar" }],
+        onlyServer: [],
+      };
+    },
+    syncWithPack: async (id, removeMissing) => {
+      await wait(1500);
+      syncedPacks.add(id);
+      return { meta: servers.get(id)!.meta, backup: null, updated: 2, added: 1, removed: removeMissing ? 1 : 0 };
     },
     packPreview: async (id, options) => {
       await wait(500);

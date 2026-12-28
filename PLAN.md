@@ -128,6 +128,14 @@
   - Интерфейс с настоящим ядром (окно Hearth) не прогонялся: проверено ядро тем же путём, что вызывает мастер.
   - Выпущена 0.14.0.
 
+- [x] Этап 7: охота на баги и сверка модов со сборкой (Opus 5.6)
+  - Решения — в `SPEC.md` (записи 2026-12-28). Контракты: `ServerStore::modify`, `Manager::pack_diff` / `sync_with_pack`,
+    `process::build_args(meta, jar, java_major)`, `level_name()` возвращает `Result`.
+  - Проверка: `cargo test --lib`; живые `live_vanilla_java8` (1.16.5), `pack_sync`, `pack_sync_bmc6` (копия сервера владельца).
+  - Чего не делать: не сохранять `ServerMeta`, прочитанную до `await` на секунды и минуты, — только `modify`.
+  - Известно и не сделано: Java на macOS качается сборкой для Windows (macOS не выпускается); зависимости Modrinth, где
+    указан только `version_id` без проекта, пропускаются.
+
 ## Что известно заранее
 
 - Лаунчер — соседний проект `Desktop\Hearth launcher` (крейт `crates/hearth-core`). Hearth его не меняет и не

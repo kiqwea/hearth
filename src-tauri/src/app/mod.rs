@@ -27,7 +27,10 @@ pub struct AppState {
     pub manager: Arc<ServerManager>,
     pub config: Mutex<AppConfig>,
     pub paths: Paths,
+    /// Выход начат: серверы останавливаются.
     quitting: AtomicBool,
+    /// Всё сохранено, можно закрываться.
+    ready_to_exit: AtomicBool,
 }
 
 struct TauriSink(AppHandle);
@@ -84,6 +87,7 @@ pub fn run() {
                 config: Mutex::new(config),
                 paths: paths.clone(),
                 quitting: AtomicBool::new(false),
+                ready_to_exit: AtomicBool::new(false),
             });
             tray::create(app.handle())?;
             // Окно скрыто до этого места (tauri.conf.json): при автозапуске с
@@ -102,7 +106,9 @@ pub fn run() {
                     .lock()
                     .map(|c| c.close_to_tray)
                     .unwrap_or(true);
-                if to_tray && !state.quitting.load(Ordering::SeqCst) {
+                // Пока при выходе сохраняются миры, окно только прячем: закрытие последнего окна завершило бы Hearth.
+                let quitting = state.quitting.load(Ordering::SeqCst);
+                if (to_tray || quitting) && !state.ready_to_exit.load(Ordering::SeqCst) {
                     api.prevent_close();
                     let _ = window.hide();
                 }
@@ -115,8 +121,9 @@ pub fn run() {
     app.run(|app, event| {
         if let RunEvent::ExitRequested { api, .. } = &event {
             let state = app.state::<AppState>();
-            if !state.quitting.load(Ordering::SeqCst) && state.manager.has_running() {
-                // Выход с работающими серверами: сначала корректно их останавливаем.
+            let busy = state.quitting.load(Ordering::SeqCst) || state.manager.has_running() || state.manager.has_critical();
+            if busy && !state.ready_to_exit.load(Ordering::SeqCst) {
+                // Выход с работающими серверами или посреди копирования мира: сначала корректно всё заканчиваем.
                 api.prevent_exit();
                 request_quit(app);
             }
@@ -169,13 +176,20 @@ pub(crate) fn request_quit(app: &AppHandle) {
         return;
     }
     let manager = state.manager.clone();
+    manager.begin_shutdown();
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         if manager.has_running() {
             tracing::info!("Выход: останавливаю серверы");
             manager.stop_all(QUIT_STOP_TIMEOUT).await;
         }
+        if manager.has_critical() {
+            tracing::info!("Выход: жду конца операций с мирами");
+            manager.wait_critical(Duration::from_secs(15 * 60)).await;
+        }
+        manager.close_ports().await;
         manager.playit().shutdown().await;
+        app.state::<AppState>().ready_to_exit.store(true, Ordering::SeqCst);
         app.exit(0);
     });
 }

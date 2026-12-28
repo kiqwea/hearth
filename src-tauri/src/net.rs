@@ -198,7 +198,10 @@ impl Http {
                 return Err(Error::Checksum { file: file_name });
             }
         }
-        fsx::rename_with_retry(&part, dest).await?;
+        if let Err(e) = fsx::rename_with_retry(&part, dest).await {
+            let _ = tokio::fs::remove_file(&part).await;
+            return Err(e.into());
+        }
         Ok(())
     }
 }

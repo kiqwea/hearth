@@ -95,7 +95,25 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         upgrade_server,
         pack_preview,
         export_pack,
+        pack_diff,
+        sync_with_pack,
     ]
+}
+
+/// Чем моды сервера отличаются от сборки Hearth Launcher, из которой он сделан.
+#[tauri::command]
+async fn pack_diff(state: State<'_, AppState>, id: String) -> Result<Option<crate::packsync::PackDiff>> {
+    state.manager.pack_diff(&id).await
+}
+
+/// Ставит на сервер те же версии модов, что в сборке.
+#[tauri::command]
+async fn sync_with_pack(state: State<'_, AppState>, id: String, remove_missing: bool) -> Result<crate::packsync::PackSyncResult> {
+    state
+        .manager
+        .sync_with_pack(&id, remove_missing)
+        .await
+        .inspect_err(|e| tracing::warn!("Сверка сервера {id} со сборкой: {e}"))
 }
 
 #[tauri::command]
@@ -392,6 +410,8 @@ async fn stop_server(state: State<'_, AppState>, id: String) -> Result<()> {
 #[tauri::command]
 async fn stop_all_servers(state: State<'_, AppState>) -> Result<()> {
     state.manager.stop_all(STOP_TIMEOUT).await;
+    // Дальше Hearth закроется для обновления: копии и замену мира обрывать нельзя.
+    state.manager.wait_critical(std::time::Duration::from_secs(15 * 60)).await;
     Ok(())
 }
 

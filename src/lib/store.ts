@@ -29,7 +29,7 @@ export type ServerTab = "overview" | "console" | "players" | "settings" | "backu
 export type View =
   | { kind: "loading" }
   | { kind: "welcome" }
-  | { kind: "wizard" }
+  | { kind: "wizard"; run?: number }
   | { kind: "server"; id: string; tab: ServerTab };
 
 export interface Toast {
@@ -57,6 +57,9 @@ interface HearthState {
   /** Новая версия Hearth, если вышла. */
   update: AvailableUpdate | null;
   updateDialogOpen: boolean;
+  /** Сервер, который уже создан в открытом мастере. */
+  wizardServer: string | null;
+  setWizardServer(id: string | null): void;
   /** Состояние playit.gg: подключение аккаунта, агент, адреса туннелей. */
   playit: PlayitStatus | null;
   /** Сервер, которому включим доступ для друзей, как только playit подключится. */
@@ -109,6 +112,10 @@ interface HearthState {
 
 let initialized = false;
 let toastSeq = 0;
+let wizardRun = 0;
+/** Перестановки сохраняются по очереди, а список обновляет только последняя. */
+let reorderSeq = 0;
+let reorderQueue: Promise<unknown> = Promise.resolve();
 
 export const useHearth = create<HearthState>((set, get) => ({
   view: { kind: "loading" },
@@ -125,6 +132,7 @@ export const useHearth = create<HearthState>((set, get) => ({
   appSettingsOpen: false,
   update: null,
   updateDialogOpen: false,
+  wizardServer: null,
   playit: null,
   pendingAccess: null,
   accessBusy: {},
@@ -266,17 +274,26 @@ export const useHearth = create<HearthState>((set, get) => ({
 
   async refreshServers() {
     const list = await api.listServers();
-    set({ servers: Object.fromEntries(list.map((s) => [s.meta.id, s])), order: list.map((s) => s.meta.id) });
+    set((st) => {
+      const servers = Object.fromEntries(list.map((s) => [s.meta.id, mergeServer(st.servers[s.meta.id], s)]));
+      // Открытого сервера больше нет (сменили папку серверов): показываем первый из новых.
+      const gone = st.view.kind === "server" && !(st.view.id in servers);
+      const view: View = !gone ? st.view : list.length ? { kind: "server", id: list[0].meta.id, tab: "overview" } : { kind: "welcome" };
+      return { servers, order: list.map((s) => s.meta.id), view };
+    });
   },
 
   async reorderServers(ids) {
     const previous = get().order;
+    const seq = ++reorderSeq;
     set({ order: ids });
+    const request = reorderQueue.then(() => api.reorderServers(ids));
+    reorderQueue = request.catch(() => {});
     try {
-      const list = await api.reorderServers(ids);
-      set({ order: list.map((s) => s.meta.id) });
+      const list = await request;
+      if (seq === reorderSeq) set({ order: list.map((s) => s.meta.id) });
     } catch (e) {
-      set({ order: previous });
+      if (seq === reorderSeq) set({ order: previous });
       get().toastError(e);
     }
   },
@@ -292,7 +309,13 @@ export const useHearth = create<HearthState>((set, get) => ({
   },
 
   async loadConsole(id) {
-    const snapshot = await api.console(id);
+    let snapshot: ConsoleLine[];
+    try {
+      snapshot = await api.console(id);
+    } catch (e) {
+      console.warn("Не удалось прочитать консоль", e);
+      return;
+    }
     set((st) => {
       // Живые строки, пришедшие, пока мы ждали снимок, тоже сохраняем.
       const last = snapshot.length ? snapshot[snapshot.length - 1].seq : -1;
@@ -302,7 +325,14 @@ export const useHearth = create<HearthState>((set, get) => ({
   },
 
   navigate(view) {
-    set({ view });
+    // Мастер уже создал сервер: «Новый сервер» начинает заново, а не показывает старый итог.
+    if (view.kind === "wizard" && get().wizardServer) set({ view: { kind: "wizard", run: ++wizardRun } });
+    else if (view.kind === "wizard" && get().view.kind === "wizard") return;
+    else set({ view });
+  },
+
+  setWizardServer(id) {
+    set({ wizardServer: id });
   },
 
   openServer(id, tab = "overview") {
@@ -338,6 +368,8 @@ export const useHearth = create<HearthState>((set, get) => ({
       const order = st.order.filter((o) => o !== id);
       const remaining = order.filter((o) => o in servers);
       if (!remaining.length) remaining.push(...Object.keys(servers));
+      // Удаление идёт несколько секунд: пользователь мог уже открыть другой экран.
+      if (st.view.kind !== "server" || st.view.id !== id) return { servers, order };
       return {
         servers,
         order,
@@ -347,6 +379,44 @@ export const useHearth = create<HearthState>((set, get) => ({
   },
 }));
 
+/**
+ * Свежие метаданные с диска, но статус, статистика и доступ — из событий: ответ
+ * мог сформироваться раньше последнего события и прийти позже него.
+ */
+function mergeServer(existing: ServerSummary | undefined, fresh: ServerSummary): ServerSummary {
+  if (!existing) return fresh;
+  return { ...fresh, status: existing.status, stats: existing.stats, direct: existing.direct ?? fresh.direct };
+}
+
+function reloadServer(serverId: string) {
+  void api.getServer(serverId).then(
+    (s) => useHearth.setState((st) => ({ servers: { ...st.servers, [serverId]: mergeServer(st.servers[serverId], s) } })),
+    () => {},
+  );
+}
+
+/** Строки консоли копятся и попадают в состояние пачкой: сборка с модами пишет их тысячами. */
+const CONSOLE_FLUSH_MS = 60;
+let pendingLines: Record<string, ConsoleLine[]> = {};
+let flushTimer: ReturnType<typeof setTimeout> | null = null;
+
+function flushConsole() {
+  flushTimer = null;
+  const pending = pendingLines;
+  pendingLines = {};
+  useHearth.setState((st) => {
+    const consoles = { ...st.consoles };
+    for (const [id, added] of Object.entries(pending)) {
+      const lines = consoles[id] ?? [];
+      // Строка могла уже прийти в снимке консоли: второй раз не добавляем.
+      const last = lines.length ? lines[lines.length - 1].seq : -1;
+      const fresh = added.filter((l) => l.seq > last);
+      if (fresh.length) consoles[id] = [...lines, ...fresh].slice(-CONSOLE_LIMIT);
+    }
+    return { consoles };
+  });
+}
+
 function setStatus(serverId: string, status: ServerStatus) {
   useHearth.setState((st) => {
     const existing = st.servers[serverId];
@@ -355,31 +425,25 @@ function setStatus(serverId: string, status: ServerStatus) {
     else delete runningSince[serverId];
     if (!existing) {
       // Новый сервер (только что создан): подтянем его метаданные.
-      void useHearth.getState().refreshServers();
+      useHearth.getState().refreshServers().catch(() => {});
       return { runningSince };
     }
-    return { servers: { ...st.servers, [serverId]: { ...existing, status } }, runningSince };
+    // Статистика — только у работающего процесса: от прошлого запуска она не остаётся.
+    const stats = status.state === "running" || status.state === "stopping" ? existing.stats : null;
+    return { servers: { ...st.servers, [serverId]: { ...existing, status, stats } }, runningSince };
   });
   // При запуске ядро очищает консоль: берём свежий снимок вместо старых строк.
   if (status.state === "starting") void useHearth.getState().loadConsole(serverId);
   // После установки в метаданных появились jar, версия Java и т.п.
-  if (status.state === "stopped" || status.state === "starting") {
-    void api.getServer(serverId).then(
-      (s) => useHearth.setState((st) => ({ servers: { ...st.servers, [serverId]: s } })),
-      () => {},
-    );
-  }
+  if (status.state === "stopped" || status.state === "starting") reloadServer(serverId);
 }
 
 function handleEvent(event: Event) {
   switch (event.type) {
     case "console": {
       const { serverId, line } = event.data;
-      useHearth.setState((st) => {
-        const lines = st.consoles[serverId] ?? [];
-        const next = lines.length >= CONSOLE_LIMIT ? [...lines.slice(1 - CONSOLE_LIMIT), line] : [...lines, line];
-        return { consoles: { ...st.consoles, [serverId]: next } };
-      });
+      (pendingLines[serverId] ??= []).push(line);
+      flushTimer ??= setTimeout(flushConsole, CONSOLE_FLUSH_MS);
       break;
     }
     case "status":
@@ -429,12 +493,7 @@ function handleEvent(event: Event) {
         return existing ? { servers: { ...st.servers, [serverId]: { ...existing, direct: info } } } : {};
       });
       // Ядро могло само включить доступ (прямой или через playit): перечитываем сервер.
-      if (info.state !== "opening") {
-        void api.getServer(serverId).then(
-          (s) => useHearth.setState((st) => ({ servers: { ...st.servers, [serverId]: s } })),
-          () => {},
-        );
-      }
+      if (info.state !== "opening") reloadServer(serverId);
       break;
     }
   }
@@ -448,11 +507,18 @@ function setMeta(meta: ServerSummary["meta"]) {
 }
 
 function onPlayit(playit: PlayitStatus) {
-  const { pendingAccess, enableFriendAccess, servers, refreshServers } = useHearth.getState();
+  const { pendingAccess, enableFriendAccess, servers, refreshServers, playit: before } = useHearth.getState();
   useHearth.setState({ playit });
+  // Аккаунт только что подключили: адрес нужен всем запущенным серверам, у которых напрямую не вышло.
+  if (playit.linked && before && !before.linked) {
+    for (const s of Object.values(servers)) {
+      if (s.meta.id === pendingAccess || s.meta.playit || s.meta.directAccess) continue;
+      if (s.status.state === "running" && s.direct?.state === "failed") void enableFriendAccess(s.meta.id);
+    }
+  }
   // Ядро само создаёт туннели запущенным серверам: если появился неизвестный туннель, перечитываем серверы.
   const known = new Set(Object.values(servers).map((s) => s.meta.playit?.tunnelId));
-  if (playit.tunnels.some((tun) => !known.has(tun.id))) void refreshServers();
+  if (playit.tunnels.some((tun) => !known.has(tun.id))) refreshServers().catch(() => {});
   if (!pendingAccess) return;
   if (playit.linked) {
     // Пользователь подтвердил подключение в браузере: сразу создаём адрес.

@@ -162,12 +162,19 @@ pub async fn close_port(port: u16) {
 struct Entry {
     info: DirectInfo,
     stop: Option<oneshot::Sender<()>>,
+    /// Порт, который сейчас держится открытым (пока есть `stop`).
+    port: Option<u16>,
 }
 
 /// Проброс портов для запущенных серверов с прямым подключением.
 pub struct DirectManager {
     sink: Arc<dyn EventSink>,
     entries: Mutex<HashMap<String, Entry>>,
+    /// Открытие и закрытие портов на роутере идут по очереди: иначе закрытие от
+    /// прошлого запуска могло бы прийти позже открытия от нового.
+    router: tokio::sync::Mutex<()>,
+    /// Фоновые задачи пробросов: при выходе ждём, пока они закроют порты.
+    tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 #[derive(Serialize, Clone, Debug, TS)]
@@ -183,7 +190,33 @@ impl DirectManager {
         Arc::new(Self {
             sink,
             entries: Mutex::new(HashMap::new()),
+            router: tokio::sync::Mutex::new(()),
+            tasks: Mutex::new(Vec::new()),
         })
+    }
+
+    async fn open(&self, port: u16, description: &str) -> Result<Ipv4Addr, DirectError> {
+        let _router = self.router.lock().await;
+        open_port(port, description).await
+    }
+
+    /// Закрывает порт, если его уже не держит открытым другой запуск.
+    async fn close(&self, port: u16) {
+        let _router = self.router.lock().await;
+        let in_use = self.lock().values().any(|e| e.stop.is_some() && e.port == Some(port));
+        if !in_use {
+            close_port(port).await;
+        }
+    }
+
+    /// Hearth закрывается: снять все пробросы (не дольше `timeout`).
+    pub async fn shutdown(&self, timeout: Duration) {
+        let ids: Vec<String> = self.lock().keys().cloned().collect();
+        for id in ids {
+            self.stop(&id);
+        }
+        let tasks = std::mem::take(&mut *self.tasks.lock().unwrap_or_else(|p| p.into_inner()));
+        let _ = tokio::time::timeout(timeout, futures_util::future::join_all(tasks)).await;
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<String, Entry>> {
@@ -200,6 +233,7 @@ impl DirectManager {
             let entry = entries.entry(id.to_string()).or_insert_with(|| Entry {
                 info: DirectInfo::default(),
                 stop: None,
+                port: None,
             });
             f(&mut entry.info);
             entry.info.clone()
@@ -226,12 +260,12 @@ impl DirectManager {
     /// Проверка при включении доступа: можно ли напрямую. Порт сразу закрывается,
     /// если сервер не запущен (`keep = false`).
     pub async fn probe(self: &Arc<Self>, id: &str, port: u16, keep: bool) -> Result<String, DirectError> {
-        let ip = open_port(port, &description(id)).await?;
+        let ip = self.open(port, &description(id)).await?;
         let address = format_address(ip, port);
         if keep {
             self.start_with(id, port, Some(address.clone()));
         } else {
-            close_port(port).await;
+            self.close(port).await;
             self.update(id, |info| {
                 *info = DirectInfo {
                     state: DirectState::Off,
@@ -262,12 +296,15 @@ impl DirectManager {
         });
         if let Some(entry) = self.lock().get_mut(id) {
             entry.stop = Some(stop_tx);
+            entry.port = Some(port);
         }
         let this = self.clone();
         let id = id.to_string();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let desc = description(&id);
             let mut first = opened.is_none();
+            // Закрываем только то, что открыли сами: порт мог быть отдан другому устройству.
+            let mut owned = opened.is_some();
             loop {
                 if first {
                     first = false;
@@ -278,15 +315,22 @@ impl DirectManager {
                     }
                 }
                 let result = tokio::select! {
-                    r = open_port(port, &desc) => r,
-                    _ = &mut stop_rx => break,
+                    r = this.open(port, &desc) => r,
+                    _ = &mut stop_rx => {
+                        // Запрос мог уже дойти до роутера.
+                        owned = true;
+                        break;
+                    }
                 };
                 match result {
-                    Ok(ip) => this.update(&id, |info| {
-                        info.state = DirectState::Open;
-                        info.address = Some(format_address(ip, port));
-                        info.error = None;
-                    }),
+                    Ok(ip) => {
+                        owned = true;
+                        this.update(&id, |info| {
+                            info.state = DirectState::Open;
+                            info.address = Some(format_address(ip, port));
+                            info.error = None;
+                        })
+                    }
                     Err(e) => {
                         tracing::warn!("Прямое подключение сервера {id}: {e}");
                         this.update(&id, |info| {
@@ -296,8 +340,13 @@ impl DirectManager {
                     }
                 }
             }
-            close_port(port).await;
+            if owned {
+                this.close(port).await;
+            }
         });
+        let mut tasks = self.tasks.lock().unwrap_or_else(|p| p.into_inner());
+        tasks.retain(|t| !t.is_finished());
+        tasks.push(task);
     }
 
     /// Сервер остановлен: снять проброс. Последний адрес остаётся для показа.

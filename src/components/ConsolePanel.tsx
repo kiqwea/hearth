@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { memo, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { Copy } from "lucide-react";
 
 import type { ConsoleLine } from "../bindings/ConsoleLine";
@@ -16,6 +16,19 @@ const EMPTY: ConsoleLine[] = [];
 const history = new Map<string, string[]>();
 
 type Filter = "all" | "warn" | "error";
+
+// Строки не меняются: уровень каждой считаем один раз, а не заново при каждой новой строке.
+const levelCache = new WeakMap<ConsoleLine, LogLevel>();
+
+function levelOf(line: ConsoleLine): LogLevel {
+  if (line.stream !== "stdout" && line.stream !== "stderr") return "info";
+  let level = levelCache.get(line);
+  if (!level) {
+    level = logLevel(line.text);
+    levelCache.set(line, level);
+  }
+  return level;
+}
 
 export function ConsolePanel({ id, compact = false, onOpenFull }: { id: string; compact?: boolean; onOpenFull?: () => void }) {
   const lines = useHearth((s) => s.consoles[id] ?? EMPTY);
@@ -36,7 +49,7 @@ export function ConsolePanel({ id, compact = false, onOpenFull }: { id: string; 
     void loadConsole(id);
   }, [id, loadConsole]);
 
-  const levels = useMemo(() => lines.map((l) => (l.stream === "stdout" || l.stream === "stderr" ? logLevel(l.text) : "info")), [lines]);
+  const levels = useMemo(() => lines.map(levelOf), [lines]);
   const counts = useMemo(
     () => ({ warn: levels.filter((l) => l === "warn").length, error: levels.filter((l) => l === "error").length }),
     [levels],
@@ -247,7 +260,7 @@ const LEVEL_COLOR: Record<LogLevel, string | undefined> = {
   error: "var(--color-err)",
 };
 
-function Line({ line, level }: { line: ConsoleLine; level: LogLevel }) {
+const Line = memo(function Line({ line, level }: { line: ConsoleLine; level: LogLevel }) {
   if (line.stream === "input") {
     return <div className="text-accent-text">&gt; {line.text}</div>;
   }
@@ -270,4 +283,4 @@ function Line({ line, level }: { line: ConsoleLine; level: LogLevel }) {
       ))}
     </div>
   );
-}
+});

@@ -385,7 +385,8 @@ impl PlayitManager {
                 return Ok(None);
             }
             match self.api.claim_exchange(code).await {
-                Ok(Ok(secret)) => return Ok(Some(secret)),
+                // Отменили, пока ждали ответа: ключ не сохраняем.
+                Ok(Ok(secret)) => return Ok(self.claim_current(seq).then_some(secret)),
                 Ok(Err(code)) if code == "UserRejected" => {
                     return Err(Error::other("Подключение отклонили на сайте playit.gg"));
                 }
@@ -401,7 +402,7 @@ impl PlayitManager {
 
     /// Отключает Hearth от аккаунта playit. Туннели в аккаунте остаются.
     pub async fn unlink(&self) -> Result<()> {
-        self.stop_agent().await;
+        self.stop_agent(true).await;
         self.secrets.delete()?;
         {
             let mut st = self.lock();
@@ -424,7 +425,10 @@ impl PlayitManager {
             Ok(run) => {
                 let changed_cache = {
                     let mut st = self.lock();
-                    let mut changed = false;
+                    // Туннели, удалённые в панели playit: их адреса больше не работают.
+                    let before = st.addresses.len();
+                    st.addresses.retain(|id, _| run.tunnels.iter().any(|t| &t.id == id) || run.pending.iter().any(|p| &p.id == id));
+                    let mut changed = st.addresses.len() != before;
                     for t in &run.tunnels {
                         if !t.display_address.is_empty() && st.addresses.get(&t.id) != Some(&t.display_address) {
                             st.addresses.insert(t.id.clone(), t.display_address.clone());
@@ -559,7 +563,7 @@ impl PlayitManager {
             st.users.is_empty()
         };
         if empty {
-            self.stop_agent().await;
+            self.stop_agent(false).await;
         }
     }
 
@@ -686,10 +690,15 @@ impl PlayitManager {
         Ok(())
     }
 
-    async fn stop_agent(&self) {
+    /// `force = false` — только если агент всё ещё никому не нужен: пока ждали
+    /// очереди, мог запуститься другой сервер.
+    async fn stop_agent(&self, force: bool) {
         let _ops = self.agent_ops.lock().await;
         let process = {
             let mut st = self.lock();
+            if !force && !st.users.is_empty() {
+                return;
+            }
             st.agent_seq += 1;
             st.process.take()
         };
@@ -705,7 +714,7 @@ impl PlayitManager {
     /// При выходе из Hearth.
     pub async fn shutdown(&self) {
         self.lock().users.clear();
-        self.stop_agent().await;
+        self.stop_agent(true).await;
     }
 
     /// Пока работает агент или создаётся туннель, раз в несколько секунд
@@ -733,6 +742,10 @@ impl PlayitManager {
                 }
             }
             this.poller.store(false, Ordering::SeqCst);
+            // Агент запустился как раз в этот момент и опрос не начал: начинаем сами.
+            if this.lock().process.is_some() && this.linked() {
+                this.ensure_poller();
+            }
         });
     }
 }

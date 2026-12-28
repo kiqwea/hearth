@@ -92,6 +92,9 @@ function Header({ server }: { server: ServerSummary }) {
   const now = useNow();
   const [pending, setPending] = useState(false);
   const [killDialog, setKillDialog] = useState<null | "manual" | "timeout">(null);
+  // Что повторить, если нажмут «Подождать»: перезапуск не должен превратиться в остановку.
+  const [waitAction, setWaitAction] = useState<"stop" | "restart">("stop");
+  const backingUp = useHearth((s) => s.backupBusy[meta.id] ?? false);
 
   const run = async (action: () => Promise<void>) => {
     setPending(true);
@@ -146,7 +149,12 @@ function Header({ server }: { server: ServerSummary }) {
 
       <div className="flex flex-wrap gap-2">
         {(state === "stopped" || state === "crashed") && (
-          <Button variant="primary" disabled={pending} onClick={() => run(() => api.start(meta.id))}>
+          <Button
+            variant="primary"
+            disabled={pending || backingUp}
+            title={backingUp ? t.backups.making : undefined}
+            onClick={() => run(() => api.start(meta.id))}
+          >
             <Play size={16} fill="currentColor" aria-hidden="true" />
             {t.actions.start}
           </Button>
@@ -159,11 +167,25 @@ function Header({ server }: { server: ServerSummary }) {
         )}
         {(state === "running" || state === "starting") && (
           <>
-            <Button variant="secondary" disabled={pending} onClick={() => run(() => api.stop(meta.id))}>
+            <Button
+              variant="secondary"
+              disabled={pending}
+              onClick={() => {
+                setWaitAction("stop");
+                void run(() => api.stop(meta.id));
+              }}
+            >
               <Square size={14} fill="currentColor" aria-hidden="true" />
               {t.actions.stop}
             </Button>
-            <Button variant="ghost" disabled={pending || state === "starting"} onClick={() => run(() => api.restart(meta.id))}>
+            <Button
+              variant="ghost"
+              disabled={pending || state === "starting"}
+              onClick={() => {
+                setWaitAction("restart");
+                void run(() => api.restart(meta.id));
+              }}
+            >
               <RotateCw size={16} aria-hidden="true" />
               {t.actions.restart}
             </Button>
@@ -195,7 +217,7 @@ function Header({ server }: { server: ServerSummary }) {
               variant="ghost"
               onClick={() => {
                 setKillDialog(null);
-                if (killDialog === "timeout") void run(() => api.stop(meta.id));
+                if (killDialog === "timeout") void run(() => (waitAction === "restart" ? api.restart(meta.id) : api.stop(meta.id)));
               }}
             >
               {t.kill.wait}

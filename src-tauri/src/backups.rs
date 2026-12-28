@@ -119,6 +119,7 @@ pub async fn backup_world(game_dir: &Path, level_name: &str, backups_dir: &Path,
         return Ok(None);
     }
     tokio::fs::create_dir_all(backups_dir).await?;
+    remove_stale_parts(backups_dir);
     let stamp = Local::now().format("%Y-%m-%d_%H-%M-%S");
     let mut dest = backups_dir.join(format!("{stamp}_{}.zip", kind.tag()));
     // Две копии в одну секунду (например, ручная сразу после авто).
@@ -138,6 +139,17 @@ pub async fn backup_world(game_dir: &Path, level_name: &str, backups_dir: &Path,
     tokio::task::spawn_blocking(move || write_zip(&sources, &dest_clone)).await??;
     tracing::info!("Бэкап мира: {}", dest.display());
     Ok(Some(dest))
+}
+
+/// Недописанные копии (`*.zip.part`): Hearth закрыли или он упал посреди
+/// копирования. Копии одного сервера идут по одной, так что чужого тут нет.
+fn remove_stale_parts(backups_dir: &Path) {
+    for entry in std::fs::read_dir(backups_dir).into_iter().flatten().flatten() {
+        if entry.file_name().to_string_lossy().ends_with(".zip.part") {
+            tracing::info!("Удаляю недописанную копию {}", entry.path().display());
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Мир одним zip для одиночной игры: папка `<name>/`, ад и энд Paper
@@ -168,8 +180,18 @@ fn safe_folder_name(name: &str) -> String {
         .chars()
         .map(|c| if c.is_control() || r#"<>:"/\|?*"#.contains(c) { '_' } else { c })
         .collect();
-    let cleaned = cleaned.trim().trim_end_matches('.').to_string();
-    if cleaned.is_empty() { "world".into() } else { cleaned }
+    let cleaned = cleaned.trim().trim_end_matches(['.', ' ']).to_string();
+    // Такие имена Windows держит за устройства: папку не распаковать.
+    let stem = cleaned.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let numbered = |p: &str| stem.strip_prefix(p).is_some_and(|n| n.len() == 1 && n.chars().all(|c| c.is_ascii_digit() && c != '0'));
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") || numbered("COM") || numbered("LPT");
+    if cleaned.is_empty() {
+        "world".into()
+    } else if reserved {
+        format!("_{cleaned}")
+    } else {
+        cleaned
+    }
 }
 
 struct ZipSource {
@@ -184,13 +206,21 @@ fn write_zip(sources: &[ZipSource], dest: &Path) -> Result<()> {
     let mut part_name = dest.file_name().unwrap_or_default().to_os_string();
     part_name.push(".part");
     let part = dest.with_file_name(part_name);
-    let result = write_zip_to(sources, &part);
-    if let Err(e) = result {
+    let result = write_zip_to(sources, &part).and_then(|()| Ok(fsx::rename_with_retry_sync(&part, dest)?));
+    if result.is_err() {
         let _ = std::fs::remove_file(&part);
-        return Err(e);
     }
-    fsx::rename_with_retry_sync(&part, dest)?;
-    Ok(())
+    result
+}
+
+/// Файл или папка исчезли, пока шло копирование: на работающем сервере моды
+/// пишут через временные файлы. Это не повод терять всю копию.
+fn if_exists<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> {
+    match result {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 fn write_zip_to(sources: &[ZipSource], path: &Path) -> Result<()> {
@@ -208,7 +238,13 @@ fn write_zip_to(sources: &[ZipSource], path: &Path) -> Result<()> {
         let mut stack = vec![source.dir.clone()];
         while let Some(current) = stack.pop() {
             let at_root = current == source.dir;
-            for entry in std::fs::read_dir(&current)? {
+            let entries = if at_root { std::fs::read_dir(&current)? } else {
+                match if_exists(std::fs::read_dir(&current))? {
+                    Some(entries) => entries,
+                    None => continue,
+                }
+            };
+            for entry in entries {
                 let entry = entry?;
                 let path = entry.path();
                 let rel = path
@@ -227,8 +263,11 @@ fn write_zip_to(sources: &[ZipSource], path: &Path) -> Result<()> {
                     if skip_file(&entry.file_name()) || (at_root && !source.root_files) || !written.insert(name.clone()) {
                         continue;
                     }
+                    let Some(mut src) = if_exists(File::open(&path))? else {
+                        tracing::info!("Файл исчез во время копирования, пропускаю: {}", path.display());
+                        continue;
+                    };
                     zip.start_file(name, options)?;
-                    let mut src = File::open(&path)?;
                     loop {
                         let n = src.read(&mut buf)?;
                         if n == 0 {
@@ -261,7 +300,7 @@ pub fn list(backups_dir: &Path) -> Vec<BackupInfo> {
             }
             let meta = e.metadata().ok().filter(|m| m.is_file())?;
             let modified = meta.modified().ok();
-            let (created, kind) = parse_name(&file);
+            let (created, kind) = parse_name(&file, modified.map(DateTime::<Utc>::from));
             let created_at = created.or_else(|| modified.map(DateTime::<Utc>::from)).unwrap_or_else(Utc::now);
             Some((BackupInfo { file, kind, created_at, size_bytes: meta.len() }, modified))
         })
@@ -272,16 +311,20 @@ pub fn list(backups_dir: &Path) -> Vec<BackupInfo> {
     list.into_iter().map(|(b, _)| b).collect()
 }
 
-/// `2026-11-23_18-00-00_auto.zip` → (время, Auto).
-fn parse_name(file: &str) -> (Option<DateTime<Utc>>, BackupKind) {
+/// `2026-11-23_18-00-00_auto.zip` → (время, Auto). Осенью час перед переводом
+/// часов повторяется: какой из двух, подскажет время записи файла.
+fn parse_name(file: &str, modified: Option<DateTime<Utc>>) -> (Option<DateTime<Utc>>, BackupKind) {
     let stem = file.strip_suffix(".zip").unwrap_or(file);
     let (Some(stamp), Some(rest)) = (stem.get(..19), stem.get(20..)) else {
         return (None, BackupKind::Other);
     };
     let created = NaiveDateTime::parse_from_str(stamp, "%Y-%m-%d_%H-%M-%S")
         .ok()
-        .and_then(|naive| Local.from_local_datetime(&naive).earliest())
-        .map(|dt| dt.with_timezone(&Utc));
+        .and_then(|naive| {
+            let local = Local.from_local_datetime(&naive);
+            let (first, second) = (local.earliest()?.with_timezone(&Utc), local.latest()?.with_timezone(&Utc));
+            Some(if modified.is_some_and(|m| m >= second) { second } else { first })
+        });
     // «auto-2» — вторая копия в ту же секунду.
     let tag = rest.rsplit_once('-').filter(|(_, n)| n.chars().all(|c| c.is_ascii_digit())).map_or(rest, |(t, _)| t);
     (created, BackupKind::from_tag(tag))
@@ -333,6 +376,10 @@ pub async fn replace_world(source: WorldSource<'_>, game_dir: &Path, level_name:
     let game_dir = game_dir.to_path_buf();
     let level = level_name.to_string();
     let staging = staging.to_path_buf();
+    // Рядом с временной папкой, на том же диске: `world-import.tmp` → `world-import.tmp.old`.
+    let mut aside = staging.clone().into_os_string();
+    aside.push(".old");
+    let aside = PathBuf::from(aside);
     let source = match source {
         WorldSource::Zip(p) => (p.to_path_buf(), true),
         WorldSource::Folder(p) => (p.to_path_buf(), false),
@@ -342,25 +389,63 @@ pub async fn replace_world(source: WorldSource<'_>, game_dir: &Path, level_name:
             std::fs::remove_dir_all(&staging)?;
         }
         std::fs::create_dir_all(&staging)?;
+        // Остаток прошлой замены (Hearth закрыли посреди неё). Мира на месте нет — это он и есть: возвращаем.
+        if aside.is_dir() {
+            for entry in std::fs::read_dir(&aside)?.flatten() {
+                let home = game_dir.join(entry.file_name());
+                if !home.exists() {
+                    fsx::rename_with_retry_sync(&entry.path(), &home)?;
+                }
+            }
+            std::fs::remove_dir_all(&aside)?;
+        }
         let result = (|| -> Result<()> {
             if source.1 {
                 extract_world_zip(&source.0, &staging, &level)?;
             } else {
                 copy_world_folder(&source.0, &staging.join(&level))?;
             }
-            for old in world_dirs(&game_dir, &level) {
-                std::fs::remove_dir_all(&old)?;
-            }
-            for entry in std::fs::read_dir(&staging)? {
-                let entry = entry?;
-                fsx::rename_with_retry_sync(&entry.path(), &game_dir.join(entry.file_name()))?;
-            }
-            Ok(())
+            swap_worlds(&staging, &world_dirs(&game_dir, &level), &game_dir, &aside)
         })();
         let _ = std::fs::remove_dir_all(&staging);
         result
     })
     .await?
+}
+
+/// Меняет папки мира местами. Старые сначала целиком отодвигаются в `aside`: если
+/// какой-то файл занят другой программой, они возвращаются, и мир остаётся как был.
+fn swap_worlds(staging: &Path, old: &[PathBuf], game_dir: &Path, aside: &Path) -> Result<()> {
+    let mut moves: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut plan: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for dir in old {
+        plan.push((dir.clone(), aside.join(dir.file_name().unwrap_or_default())));
+    }
+    for entry in std::fs::read_dir(staging)? {
+        let entry = entry?;
+        plan.push((entry.path(), game_dir.join(entry.file_name())));
+    }
+    std::fs::create_dir_all(aside)?;
+    for (from, to) in plan {
+        if let Err(e) = fsx::rename_with_retry_sync(&from, &to) {
+            tracing::warn!("Мир не заменён, возвращаю прежний: {} → {}: {e}", from.display(), to.display());
+            for (from, to) in moves.iter().rev() {
+                if let Err(e) = fsx::rename_with_retry_sync(to, from) {
+                    tracing::error!("Не удалось вернуть {}: {e}. Папка осталась в {}", from.display(), to.display());
+                }
+            }
+            // Пустая — удалится, а если вернуть что-то не вышло, останется.
+            let _ = std::fs::remove_dir(aside);
+            return Err(Error::other(format!(
+                "Не удалось заменить мир: его файлы заняты другой программой ({e}). Закройте её и попробуйте ещё раз"
+            )));
+        }
+        moves.push((from, to));
+    }
+    if let Err(e) = std::fs::remove_dir_all(aside) {
+        tracing::warn!("Старый мир не удалён из {}: {e}", aside.display());
+    }
+    Ok(())
 }
 
 /// Проверяет, что папка похожа на мир Minecraft.
@@ -613,6 +698,7 @@ mod tests {
 
     #[test]
     fn names_are_parsed() {
+        let parse_name = |file: &str| super::parse_name(file, None);
         let (at, kind) = parse_name("2026-11-23_18-05-00_auto.zip");
         assert_eq!(kind, BackupKind::Auto);
         assert_eq!(at.unwrap().with_timezone(&Local).format("%H:%M").to_string(), "18:05");
@@ -759,5 +845,39 @@ mod tests {
         archive.by_name("Сервер_ друзья/level.dat").unwrap().read_to_string(&mut level).unwrap();
         assert_eq!(level, "level");
         assert!(!dir.path().join("out.zip.part").exists());
+    }
+
+    #[test]
+    fn folder_names_windows_can_unpack() {
+        for (name, want) in [("Мир .", "Мир"), ("con", "_con"), ("COM1.x", "_COM1.x"), ("Common", "Common"), ("a:b", "a_b"), ("...", "world")] {
+            assert_eq!(safe_folder_name(name), want, "{name}");
+        }
+    }
+
+    /// Файл мира занят другой программой: мир остаётся прежним целиком.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn replace_world_rolls_back_when_file_is_locked() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (game, new) = (dir.path().join("server"), dir.path().join("new"));
+        for (root, text) in [(game.join("world"), "старый"), (new.clone(), "новый")] {
+            std::fs::create_dir_all(root.join("region")).unwrap();
+            std::fs::write(root.join("level.dat"), text).unwrap();
+            std::fs::write(root.join("region/r.0.0.mca"), text).unwrap();
+        }
+        let staging = dir.path().join("world-import.tmp");
+        let level = || std::fs::read_to_string(game.join("world/level.dat")).unwrap();
+
+        // Чтение разрешено, удаление и переименование — нет.
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(1).open(game.join("world/region/r.0.0.mca")).unwrap();
+        assert!(replace_world(WorldSource::Folder(&new), &game, "world", &staging).await.is_err());
+        assert_eq!(level(), "старый");
+        assert!(game.join("world/region/r.0.0.mca").is_file());
+        drop(lock);
+
+        replace_world(WorldSource::Folder(&new), &game, "world", &staging).await.unwrap();
+        assert_eq!(level(), "новый");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2, "временных папок не осталось");
     }
 }

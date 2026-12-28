@@ -99,11 +99,14 @@ export function PregenCard({
   server,
   chunkyInstalled,
   installing,
+  installDisabled,
   onInstallChunky,
 }: {
   server: ServerSummary;
   chunkyInstalled: boolean;
   installing: boolean;
+  /** Ставится другой мод: второй сразу не начинаем. */
+  installDisabled: boolean;
   onInstallChunky: () => void;
 }) {
   const { meta, status } = server;
@@ -191,7 +194,7 @@ export function PregenCard({
       {!chunkyInstalled ? (
         <div className="flex flex-wrap items-center gap-3">
           <span className="flex-1 text-[13px] text-soft">{t.pregen.needChunky}</span>
-          <Button size="sm" className="!h-10" disabled={installing} onClick={onInstallChunky}>
+          <Button size="sm" className="!h-10" disabled={installing || installDisabled} onClick={onInstallChunky}>
             {installing ? <Spinner className="!w-4 !h-4 !border-2" /> : null}
             {t.pregen.installChunky}
           </Button>

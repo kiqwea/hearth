@@ -213,10 +213,13 @@ pub struct Project {
 }
 
 pub async fn projects(http: &Http, ids: &[&str]) -> Result<Vec<Project>> {
-    if ids.is_empty() {
-        return Ok(Vec::new());
+    // Id идут в адресе запроса: у больших сборок модов он вышел бы слишком длинным.
+    let mut out = Vec::new();
+    for chunk in ids.chunks(100) {
+        let part: Vec<Project> = http.get_json(SERVICE, &format!("{API}/projects?ids={}", json_list(chunk))).await?;
+        out.extend(part);
     }
-    http.get_json(SERVICE, &format!("{API}/projects?ids={}", json_list(ids))).await
+    Ok(out)
 }
 
 #[derive(Serialize)]

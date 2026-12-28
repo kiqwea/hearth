@@ -32,6 +32,7 @@ export function ServerVersion({ server }: { server: ServerSummary }) {
 
   const check = useCallback(async () => {
     setFailed(null);
+    setInfo(null); // прежний ответ мог предлагать версию, которую только что поставили
     try {
       setInfo(await api.checkServerUpdate(meta.id));
     } catch (e) {
@@ -139,6 +140,7 @@ export function ServerVersion({ server }: { server: ServerSummary }) {
         }
       >
         <p className="m-0">{t.upgrade.planText}</p>
+        {meta.launcherInstance && <p className="m-0 text-warn">{t.packSync.versionNote(null)}</p>}
         {plan === null ? (
           <p className="m-0 flex items-center gap-2.5 text-muted">
             <Spinner className="!w-4 !h-4 !border-2" />

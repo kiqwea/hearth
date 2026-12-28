@@ -83,7 +83,8 @@ export function withPort(host: string, port: number): string {
 
 /** Первая буква названия для значка сервера. */
 export function initial(name: string): string {
-  return (name.trim()[0] ?? "?").toUpperCase();
+  // Не `[0]`: эмодзи занимает два «символа», и половина превратилась бы в «�».
+  return ([...name.trim()][0] ?? "?").toUpperCase();
 }
 
 const AVATAR_COLORS: Array<[string, string]> = [

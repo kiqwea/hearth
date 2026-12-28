@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Info, Trash } from "lucide-react";
 
 import type { ServerSummary } from "../../bindings/ServerSummary";
@@ -34,13 +34,21 @@ export function SettingsTab({ server }: { server: ServerSummary }) {
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleteTunnel, setDeleteTunnel] = useState(true);
 
+  const [loadFailed, setLoadFailed] = useState(false);
+  const loaded = useRef<Record<string, string> | null>(null);
+
   const load = useCallback(async () => {
+    setLoadFailed(false);
     try {
       const entries = await api.getProperties(meta.id);
       const map = Object.fromEntries(entries.map((e) => [e.key, e.value]));
+      const before = loaded.current;
+      loaded.current = map;
       setOriginal(map);
-      setDraft(map);
+      // Перечитали (сохранили другое, переключили пиратский режим): несохранённые правки остаются.
+      setDraft((d) => (before ? { ...map, ...Object.fromEntries(Object.entries(d).filter(([k, v]) => v !== before[k])) } : map));
     } catch (e) {
+      setLoadFailed(true);
       toastError(e);
     }
   }, [meta.id, toastError]);
@@ -119,7 +127,7 @@ export function SettingsTab({ server }: { server: ServerSummary }) {
   if (!original) {
     return (
       <div className="py-10 flex justify-center">
-        <Spinner />
+        {loadFailed ? <Button onClick={() => void load()}>{t.actions.retry}</Button> : <Spinner />}
       </div>
     );
   }
@@ -187,7 +195,13 @@ export function SettingsTab({ server }: { server: ServerSummary }) {
       {groups.map((g) => (
         <Group key={g.title} title={g.title}>
           {g.items.map((def) => (
-            <PropertyRow key={def.key} def={def} value={value(def)} onChange={(v) => set(def.key, v)} />
+            <PropertyRow
+              key={def.key}
+              def={def}
+              value={value(def)}
+              saved={original[def.key] ?? def.default}
+              onChange={(v) => set(def.key, v)}
+            />
           ))}
           {g.title === "Доступ" && <PirateMode server={server} onChanged={() => void load()} />}
         </Group>
@@ -304,7 +318,18 @@ function Row({
   );
 }
 
-function PropertyRow({ def, value, onChange }: { def: PropertyDef; value: string; onChange: (v: string) => void }) {
+function PropertyRow({
+  def,
+  value,
+  saved,
+  onChange,
+}: {
+  def: PropertyDef;
+  value: string;
+  /** Что сейчас в файле: сюда возвращается стёртое число. */
+  saved: string;
+  onChange: (v: string) => void;
+}) {
   const id = `prop-${def.key}`;
   const kind = def.kind;
   switch (kind.type) {
@@ -325,6 +350,7 @@ function PropertyRow({ def, value, onChange }: { def: PropertyDef; value: string
             value={value}
             onChange={(e) => onChange(e.target.value)}
             onBlur={(e) => {
+              if (e.target.value.trim() === "") return onChange(saved);
               const n = Number(e.target.value);
               const clamped = Number.isFinite(n) ? Math.max(kind.min, Math.min(kind.max, Math.round(n))) : Number(def.default);
               onChange(String(clamped));
